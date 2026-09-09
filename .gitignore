@@ -1,0 +1,21 @@
+# Arduino build output
+.build/
+build/
+
+# VS Code local C/C++ configuration
+.vscode/c_cpp_properties.json
+
+# Android Studio and Gradle output
+android_webview_app/.gradle/
+android_webview_app/.idea/
+android_webview_app/build/
+android_webview_app/app/build/
+android_webview_app/local.properties
+
+# Android packaging artifacts
+*.apk
+*.aab
+
+# Local recovery and archive copies
+*.bak
+*_backup.zip

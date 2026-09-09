@@ -1,0 +1,2 @@
+// Keep repositories in settings.gradle so Gradle can enforce
+// dependencyResolutionManagement with FAIL_ON_PROJECT_REPOS.

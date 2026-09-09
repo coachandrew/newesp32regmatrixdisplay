@@ -1,0 +1,1149 @@
+#include "web_page.h"
+#include "bout_info.h"
+#include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
+#include <Adafruit_GFX.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold18pt7b.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <esp_now.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <Preferences.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <Wire.h>
+#include "driver/i2s_std.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <math.h>
+
+#define TWO_BOARDS_MODE true
+
+#if TWO_BOARDS_MODE
+  #define PANEL_CHAIN 2
+#else
+  #define PANEL_CHAIN 1
+#endif
+
+#define PANEL_RES_X 64
+#define PANEL_RES_Y 64
+
+// ====================== AUDIO PINS ======================
+#define SDA_PIN 47
+#define SCL_PIN 48
+#define AMP_EN  11
+
+#define I2S_MCLK 12
+#define I2S_BCLK 43
+#define I2S_WS   38
+#define I2S_DOUT 21
+
+#define AUDIO_SAMPLE_RATE 16000
+#define ES8311_I2C_ADDR   0x18
+// ========================================================
+
+// ================= ESP32-S3 HUB75 DEFAULT PINS =================
+#define R1_PIN 4
+#define G1_PIN 5
+#define B1_PIN 6
+#define R2_PIN 7
+#define G2_PIN 15
+#define B2_PIN 16
+
+#define A_PIN  18
+#define B_PIN  8
+#define C_PIN  3
+#define D_PIN  42
+#define E_PIN  9 
+
+#define LAT_PIN 40
+#define OE_PIN  2
+#define CLK_PIN 41
+// ===============================================================
+
+MatrixPanel_I2S_DMA *dma_display = nullptr;
+static i2s_chan_handle_t tx_chan = NULL;
+
+static TaskHandle_t audioTaskHandle = NULL;
+HardwareSerial WiredSerial(1);
+static volatile bool shouldBuzzerBeOn = false;
+static volatile uint32_t playToneFreq = 1000;
+
+enum MessageType_t { EVENT, HEARTBEAT, PAIRING_REQUEST };
+typedef struct struct_message {
+    MessageType_t type;
+    uint32_t event;
+    int piste_ID;
+    long messagenumber;
+} struct_message;
+
+#define MAIN_TYPE_MASK          0xFF000000
+#define EVENT_LIGHTS            0x00000000
+#define EVENT_TIMER             0x01000000
+#define EVENT_ROUND             0x02000000
+#define EVENT_WEAPON            0x04000000
+#define EVENT_UI_INPUT          0x06000000
+#define EVENT_SCORE_LEFT        0x07000000
+#define EVENT_SCORE_RIGHT       0x08000000
+#define EVENT_PRIO              0x09000000
+#define EVENT_YELLOW_CARD_LEFT  0x0A000000
+#define EVENT_YELLOW_CARD_RIGHT 0x0B000000
+#define EVENT_RED_CARD_LEFT     0x0C000000
+#define EVENT_RED_CARD_RIGHT    0x0D000000
+#define EVENT_P_CARD            0x12000000
+#define EVENT_UW2F_TIMER        0x13000000
+#define EVENT_TIMER_STATE       0x10000000
+#define EVENT_STATE_CHANGED     0x40000000
+
+#define EVENT_WS2812_AUTOREF_MODE          0x08060003
+#define EVENT_WS2812_ENGARDE_PRETS_ALLEZ   0x08060000
+#define EVENT_WS2812_WARNING               0x08060001
+
+#define WEAPON_MASK_FOIL        0x00000001
+#define WEAPON_MASK_EPEE        0x00000002
+#define WEAPON_MASK_SABRE       0x00000004
+#define WEAPON_MASK_UNKNOWN     0x00000008
+
+#define UI_INPUT_BUZZ           0x00000018
+#define UI_INPUT_AUTOREF        0x0000001F
+#define EVENT_TOGGLE_BUZZER     0x14000000
+
+Preferences preferences;
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+
+int target_piste_ID = 1;
+
+bool isSequenceActive = false;
+unsigned long sequenceStartTime = 0;
+bool sequenceBuzzerSounded = false;
+
+// ================= BOUT & FENCER SCHEDULE =================
+const Bout boutSchedule[] = {
+    {1, "SMITH", "JOHNSON"},
+    {2, "WILLIAMS", "BROWN"},
+    {3, "JONES", "GARCIA"},
+    {4, "MILLER", "DAVIS"},
+    {5, "RODRIGUEZ", "MARTINEZ"}
+};
+const size_t TOTAL_BOUTS = sizeof(boutSchedule) / sizeof(boutSchedule[0]);
+size_t currentBoutIndex = 0;
+bool boutFinishedHandled = false;
+// ==========================================================
+
+struct PisteState {
+    uint8_t leftScore = 0, rightScore = 0;
+    uint8_t min = 3, sec = 0, hund = 0, round = 1, totalRounds = 3;
+    bool leftLight = false, rightLight = false;
+    bool leftWhite = false, rightWhite = false;
+    uint8_t leftYellow = 0, rightYellow = 0, leftRed = 0, rightRed = 0;
+    uint8_t leftP = 0, rightP = 0;
+    uint8_t prioState = 0;
+    uint8_t weapon = WEAPON_MASK_EPEE;
+    
+    uint8_t boutNumber = 1;
+    char stageLabel[8] = "POOL";
+    char fencerLeft[32] = "SMITH";
+    char fencerRight[32] = "JOHNSON";
+};
+PisteState state;
+
+volatile uint8_t vLeftScore = 0, vRightScore = 0;
+volatile uint8_t vMin = 3, vSec = 0, vHund = 0, vRound = 1, vTotalRounds = 3;
+volatile bool vLeftLight = false, vRightLight = false;
+volatile bool vLeftWhite = false, vRightWhite = false;
+volatile uint8_t vLeftYellow = 0, vRightYellow = 0, vLeftRed = 0, vRightRed = 0;
+volatile uint8_t vLeftP = 0, vRightP = 0;
+volatile uint8_t vPrioState = 0;
+volatile uint8_t vWeapon = WEAPON_MASK_EPEE;
+
+volatile bool isClockRunning = false;
+volatile bool dataChanged = true;
+volatile bool uw2fActive = false;
+volatile uint16_t vUw2fSeconds = 0;
+
+uint32_t timerAnchorMs = 180000;
+unsigned long timerAnchorAt = 0;
+bool timerAnchorRunning = false;
+bool timerAnchorInitialized = false;
+
+volatile bool remoteBuzzerTriggered = false;
+volatile uint32_t remoteBuzzerFreq = 1000;
+volatile uint32_t remoteBuzzerDuration = 0;
+
+uint32_t localNonCombatSeconds = 0;
+uint8_t lastTrackedSeconds = 255, lastTrackedMinutes = 255;
+unsigned long lastDisplayRefreshTime = 0;
+unsigned long lastWsBroadcastTime = 0;
+bool isPeerRegistered = false;
+long lastEventMessageNumber = -1;
+portMUX_TYPE messageFilterMux = portMUX_INITIALIZER_UNLOCKED;
+uint8_t uartFrame[sizeof(struct_message)];
+uint8_t uartFrameLength = 0;
+uint8_t uartFrameIndex = 0;
+uint16_t uartFrameCrc = 0;
+uint8_t uartParserState = 0;
+
+uint8_t lastSettledPrio = 0;
+unsigned long prioAnimStartTime = 0;
+const unsigned long PRIO_ANIM_DURATION = 1500;
+
+uint16_t ColorBlack, ColorRed, ColorGreen, ColorWhite, ColorYellow, ColorOrange, ColorCyan, ColorBlue;
+bool acceptEventMessageNumber(long messageNumber) {
+    bool accept = false;
+    portENTER_CRITICAL(&messageFilterMux);
+
+    // The host counter restarts near zero after reboot. Do not accept delayed
+    // old packets as a new session, except for an unmistakable low reset value.
+    if (lastEventMessageNumber >= 0 &&
+        messageNumber <= lastEventMessageNumber &&
+        (lastEventMessageNumber - messageNumber) <= 8) {
+        accept = false;
+    } else if (lastEventMessageNumber > 32 && messageNumber <= 2) {
+        lastEventMessageNumber = messageNumber;
+        accept = true;
+    } else if (lastEventMessageNumber >= 0 &&
+               messageNumber < lastEventMessageNumber) {
+        accept = false;
+    } else {
+        lastEventMessageNumber = messageNumber;
+        accept = true;
+    }
+
+    portEXIT_CRITICAL(&messageFilterMux);
+    return accept;
+}
+
+void loadBoutInfo(size_t index) {
+    if (index >= TOTAL_BOUTS) return;
+    currentBoutIndex = index;
+    state.boutNumber = boutSchedule[index].boutNumber;
+    strncpy(state.fencerLeft, boutSchedule[index].fencerLeft, sizeof(state.fencerLeft) - 1);
+    strncpy(state.fencerRight, boutSchedule[index].fencerRight, sizeof(state.fencerRight) - 1);
+    state.fencerLeft[sizeof(state.fencerLeft) - 1] = '\0';
+    state.fencerRight[sizeof(state.fencerRight) - 1] = '\0';
+    dataChanged = true;
+}
+
+void advanceToNextBout() {
+    if (currentBoutIndex + 1 < TOTAL_BOUTS) {
+        loadBoutInfo(currentBoutIndex + 1);
+    }
+}
+
+void writeReg(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(ES8311_I2C_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    Wire.endTransmission();
+}
+
+void initES8311() {
+    writeReg(0x44, 0x08); writeReg(0x44, 0x08);
+    writeReg(0x01, 0x30); writeReg(0x02, 0x00);
+    writeReg(0x03, 0x10); writeReg(0x16, 0x24);
+    writeReg(0x04, 0x10); writeReg(0x05, 0x00);
+    writeReg(0x0B, 0x00); writeReg(0x0C, 0x00);
+    writeReg(0x10, 0x1F); writeReg(0x11, 0x7F);
+    writeReg(0x00, 0x80); writeReg(0x01, 0x3F);
+    writeReg(0x13, 0x10); writeReg(0x1B, 0x0A);
+    writeReg(0x1C, 0x6A); writeReg(0x44, 58);
+    writeReg(0x17, 0xBF); writeReg(0x0E, 0x02);
+    writeReg(0x12, 0x00); writeReg(0x14, 0x1A);
+    writeReg(0x0D, 0x01); writeReg(0x15, 0x40);
+    writeReg(0x37, 0x08); writeReg(0x32, 0xFF);
+}
+
+void audio_render_task(void *pvParameters) {
+    static int16_t audio_buf[64 * 2];
+    float phase = 0.0f;
+
+    while (true) {
+        if (!shouldBuzzerBeOn) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        uint32_t freq = playToneFreq;
+
+        for (size_t i = 0; i < 64; i++) {
+            float saw_value = (phase / PI) - 1.0f;
+            int16_t s = (int16_t)(saw_value * 12000);
+
+            audio_buf[i * 2]     = s;
+            audio_buf[i * 2 + 1] = s;
+
+            phase += 2.0f * PI * (float)freq / (float)AUDIO_SAMPLE_RATE;
+            if (phase >= 2.0f * PI) {
+                phase -= 2.0f * PI;
+            }
+        }
+
+        size_t written;
+        i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &written, portMAX_DELAY);
+    }
+}
+
+void setHardwareBuzzerState(uint32_t freq, bool on) {
+    Serial.printf("[AUDIO] %s freq=%lu\n", on ? "ON" : "OFF", (unsigned long)freq);
+    if (on) {
+        playToneFreq = freq;
+        shouldBuzzerBeOn = true;
+        digitalWrite(AMP_EN, HIGH);
+    } else {
+        shouldBuzzerBeOn = false;
+        digitalWrite(AMP_EN, LOW);
+    }
+}
+
+void triggerManualBuzzer(uint32_t freq, uint32_t duration) {
+    remoteBuzzerFreq = freq;
+    remoteBuzzerDuration = duration;
+    remoteBuzzerTriggered = true;
+    setHardwareBuzzerState(freq, true);
+}
+
+void setupAudio() {
+    pinMode(AMP_EN, OUTPUT);
+    digitalWrite(AMP_EN, LOW);
+
+    Wire.begin(SDA_PIN, SCL_PIN);
+    initES8311();
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 2;
+    chan_cfg.dma_frame_num = 128;
+    i2s_new_channel(&chan_cfg, &tx_chan, NULL);
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = (gpio_num_t)I2S_MCLK,
+            .bclk = (gpio_num_t)I2S_BCLK,
+            .ws   = (gpio_num_t)I2S_WS,
+            .dout = (gpio_num_t)I2S_DOUT,
+            .din  = GPIO_NUM_NC
+        }
+    };
+
+    i2s_channel_init_std_mode(tx_chan, &std_cfg);
+    i2s_channel_enable(tx_chan);
+
+    xTaskCreatePinnedToCore(audio_render_task, "AudioTask", 4096, NULL, 3, &audioTaskHandle, 0);
+}
+
+void broadcastStateWebSocket() {
+    if (ws.count() == 0) return;
+
+    String json = "{";
+    json += "\"piste\":" + String(target_piste_ID) + ",";
+    json += "\"leftScore\":" + String(state.leftScore) + ",";
+    json += "\"rightScore\":" + String(state.rightScore) + ",";
+    json += "\"min\":" + String(state.min) + ",";
+    json += "\"sec\":" + String(state.sec) + ",";
+    json += "\"hund\":" + String(state.hund) + ",";
+    json += "\"round\":" + String(state.round) + ",";
+    json += "\"totalRounds\":" + String(state.totalRounds) + ",";
+    json += "\"leftLight\":" + String(state.leftLight ? "true" : "false") + ",";
+    json += "\"rightLight\":" + String(state.rightLight ? "true" : "false") + ",";
+    json += "\"leftWhite\":" + String(state.leftWhite ? "true" : "false") + ",";
+    json += "\"rightWhite\":" + String(state.rightWhite ? "true" : "false") + ",";
+    json += "\"weapon\":\"" + String(state.weapon == WEAPON_MASK_FOIL ? "FOIL" : (state.weapon == WEAPON_MASK_SABRE ? "SABRE" : "EPEE")) + "\",";
+    json += "\"bout\":" + String(state.boutNumber) + ",";
+    json += "\"fencerLeft\":\"" + String(state.fencerLeft) + "\",";
+    json += "\"fencerRight\":\"" + String(state.fencerRight) + "\"";
+    json += "}";
+
+    ws.textAll(json);
+}
+
+void applyBoutDisplayInfo(uint8_t boutNumber, const String &stageName, const String &leftName, const String &rightName) {
+    Serial.printf("[BOUT] %s #%u: %s vs %s\n", stageName.c_str(), boutNumber,
+                  leftName.c_str(), rightName.c_str());
+    state.boutNumber = boutNumber;
+    strncpy(state.stageLabel, stageName.c_str(), sizeof(state.stageLabel) - 1);
+    state.stageLabel[sizeof(state.stageLabel) - 1] = '\0';
+    strncpy(state.fencerLeft, leftName.c_str(), sizeof(state.fencerLeft) - 1);
+    strncpy(state.fencerRight, rightName.c_str(), sizeof(state.fencerRight) - 1);
+    state.fencerLeft[sizeof(state.fencerLeft) - 1] = '\0';
+    state.fencerRight[sizeof(state.fencerRight) - 1] = '\0';
+    dataChanged = true;
+}
+
+bool setTargetPiste(int requestedPiste) {
+    if (requestedPiste < 1 || requestedPiste > 200) {
+        Serial.printf("[PISTE] Invalid piste ID %d; valid range is 1-200\n",
+                      requestedPiste);
+        return false;
+    }
+
+    target_piste_ID = requestedPiste;
+    preferences.begin("fencing", false);
+    preferences.putInt("piste_id", target_piste_ID);
+    preferences.end();
+    Serial.printf("[PISTE] Piste ID changed to %d and saved\n", target_piste_ID);
+    dataChanged = true;
+    return true;
+}
+
+void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT) {
+        data[len] = 0;
+        String message = String((char*)data);
+        if (message.startsWith("SET_PISTE:")) {
+            int newPiste = message.substring(10).toInt();
+            setTargetPiste(newPiste);
+        } else if (message.startsWith("SET_BOUT_INFO:")) {
+            String payload = message.substring(String("SET_BOUT_INFO:").length());
+            int stageSep = payload.indexOf('|');
+            int firstSep = payload.indexOf('|', stageSep + 1);
+            int secondSep = payload.indexOf('|', firstSep + 1);
+            if (stageSep > 0 && firstSep > stageSep && secondSep > firstSep) {
+                String stageName = payload.substring(0, stageSep);
+                int boutNum = payload.substring(stageSep + 1, firstSep).toInt();
+                String leftName = payload.substring(firstSep + 1, secondSep);
+                String rightName = payload.substring(secondSep + 1);
+                stageName.trim();
+                leftName.trim();
+                rightName.trim();
+                if (stageName.length() == 0) stageName = "POOL";
+                if (leftName.length() == 0) leftName = "TBD";
+                if (rightName.length() == 0) rightName = "TBD";
+                applyBoutDisplayInfo((uint8_t)max(1, boutNum), stageName, leftName, rightName);
+            }
+        } else if (message == "NEXT_BOUT") {
+            advanceToNextBout();
+        } else if (message == "BUZZ") {
+            Serial.println("[WS] TRIGGER BUZZER button pressed");
+            triggerManualBuzzer(1000, 500);
+        }
+    }
+}
+
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+    if (type == WS_EVT_CONNECT) {
+        broadcastStateWebSocket();
+    } else if (type == WS_EVT_DATA) {
+        handleWebSocketMessage(arg, data, len);
+    }
+}
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
+    const uint8_t * mac_addr = recv_info ? recv_info->src_addr : nullptr;
+#else
+void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
+#endif
+    if (len != sizeof(struct_message)) return;
+    struct_message msg;
+    memcpy(&msg, incomingData, sizeof(msg));
+
+    if (msg.piste_ID != target_piste_ID) return;
+    if (msg.type != EVENT) return;
+    if (!acceptEventMessageNumber(msg.messagenumber)) return;
+
+    if (!isPeerRegistered && mac_addr != nullptr) {
+        esp_now_peer_info_t peerInfo = {};
+        memcpy(peerInfo.peer_addr, mac_addr, 6);
+        peerInfo.channel = 5;
+        if (esp_now_add_peer(&peerInfo) == ESP_OK) isPeerRegistered = true;
+    }
+
+    if (msg.event == EVENT_WS2812_AUTOREF_MODE || msg.event == EVENT_WS2812_ENGARDE_PRETS_ALLEZ || msg.event == EVENT_WS2812_WARNING) {
+        vLeftLight = vRightLight = vLeftWhite = vRightWhite = false;
+        isClockRunning = false;
+        if (!isSequenceActive) {
+            isSequenceActive = true;
+            sequenceStartTime = millis();
+            sequenceBuzzerSounded = false;
+        }
+        dataChanged = true;
+        return;
+    }
+
+    uint32_t mainType = msg.event & MAIN_TYPE_MASK;
+    uint32_t subData  = msg.event & 0x00FFFFFF;
+
+    if (mainType == EVENT_WEAPON) {
+        uint8_t wp = subData & 0x0F;
+        if (wp & WEAPON_MASK_EPEE) vWeapon = WEAPON_MASK_EPEE;
+        else if (wp & WEAPON_MASK_FOIL) vWeapon = WEAPON_MASK_FOIL;
+        else if (wp & WEAPON_MASK_SABRE) vWeapon = WEAPON_MASK_SABRE;
+        else if (wp & WEAPON_MASK_UNKNOWN) vWeapon = WEAPON_MASK_UNKNOWN;
+        dataChanged = true;
+        return;
+    }
+
+    if (mainType == EVENT_STATE_CHANGED) {
+        uint8_t parsedWeapon = (subData >> 16) & 0x0F;
+        if (parsedWeapon & WEAPON_MASK_EPEE) vWeapon = WEAPON_MASK_EPEE;
+        else if (parsedWeapon & WEAPON_MASK_FOIL) vWeapon = WEAPON_MASK_FOIL;
+        else if (parsedWeapon & WEAPON_MASK_SABRE) vWeapon = WEAPON_MASK_SABRE;
+        else if (parsedWeapon & WEAPON_MASK_UNKNOWN) vWeapon = WEAPON_MASK_UNKNOWN;
+        dataChanged = true;
+    }
+
+    if (msg.event == EVENT_TOGGLE_BUZZER) {
+        triggerManualBuzzer(1200, 750);
+        return;
+    }
+
+    if (mainType == EVENT_UI_INPUT) {
+        uint32_t uiCmd = subData & 0x000000FF;
+        if (uiCmd == UI_INPUT_BUZZ) {
+            triggerManualBuzzer(1000, 500);
+            return;
+        }
+        if (uiCmd == 0x00000003 || subData == 0x00000003) {
+            vLeftScore = vRightScore = 0; vMin = 3; vSec = 0; vHund = 0; vRound = 1; vTotalRounds = 3;
+            vLeftLight = vRightLight = vLeftWhite = vRightWhite = false;
+            vLeftYellow = vRightYellow = vLeftRed = vRightRed = vLeftP = vRightP = 0;
+            vPrioState = 0;
+            isClockRunning = false; uw2fActive = false; dataChanged = true;
+            vUw2fSeconds = 0;
+            timerAnchorMs = 180000;
+            timerAnchorAt = millis();
+            timerAnchorRunning = false;
+            timerAnchorInitialized = true;
+            isSequenceActive = false;
+            boutFinishedHandled = false;
+            return;
+        }
+    }
+
+    if (mainType == EVENT_LIGHTS || mainType == 0x21000000 || mainType == 0x22000000) {
+        isSequenceActive = false;
+    }
+
+    if (mainType == EVENT_SCORE_LEFT)   vLeftScore = subData & 0xFF;
+    if (mainType == EVENT_SCORE_RIGHT)  vRightScore = subData & 0xFF;
+
+    if (mainType == EVENT_ROUND) {
+        vRound = subData & 0xFF;
+        uint8_t totalBytesParsed = (subData >> 8) & 0xFF;
+        if (totalBytesParsed == 1 || totalBytesParsed == 2 || totalBytesParsed == 3 || totalBytesParsed == 9) {
+            vTotalRounds = totalBytesParsed;
+        } else {
+            if (vRound > vTotalRounds) vTotalRounds = (vRound <= 3) ? 3 : 9;
+        }
+    }
+
+    if (mainType == EVENT_PRIO) vPrioState = subData & 0xFF;
+
+    if (mainType == 0x21000000 || mainType == 0x22000000) {
+        if (subData & 0x01) vLeftLight = true;
+        if (subData & 0x04) vLeftWhite = true;
+        if (subData & 0x02) vRightLight = true;
+        if (subData & 0x08) vRightWhite = true;
+    }
+
+    if (mainType == EVENT_LIGHTS) {
+        if (subData == 0) {
+            vLeftLight = vRightLight = vLeftWhite = vRightWhite = false;
+        } else {
+            if (subData & 0x80) vLeftLight = true;
+            if (subData & 0x04) vRightLight = true;
+            if (subData & 0x40) vLeftWhite = true;
+            if (subData & 0x08) vRightWhite = true;
+        }
+    }
+
+    if (mainType == EVENT_YELLOW_CARD_LEFT)  vLeftYellow = subData & 0xFF;
+    if (mainType == EVENT_YELLOW_CARD_RIGHT) vRightYellow = subData & 0xFF;
+    if (mainType == EVENT_RED_CARD_LEFT)     vLeftRed = subData & 0xFF;
+    if (mainType == EVENT_RED_CARD_RIGHT)    vRightRed = subData & 0xFF;
+
+    if (mainType == EVENT_P_CARD) {
+        vLeftP = subData & 0xFF;
+        vRightP = (subData >> 8) & 0xFF;
+    }
+
+    if (mainType == EVENT_UW2F_TIMER) {
+        uint8_t uw2fSeconds = (subData >> 8) & 0xFF;
+        uint8_t uw2fMinutes = (subData >> 16) & 0xFF;
+        vUw2fSeconds = (uint16_t)uw2fMinutes * 60U + uw2fSeconds;
+        uw2fActive = vUw2fSeconds > 0;
+    }
+
+    if (mainType == EVENT_TIMER_STATE) {
+        if (timerAnchorInitialized && timerAnchorRunning) {
+            uint32_t elapsedMs = millis() - timerAnchorAt;
+            timerAnchorMs = timerAnchorMs > elapsedMs ? timerAnchorMs - elapsedMs : 0;
+        }
+        isClockRunning = (subData & 0x01) != 0;
+                if (!isClockRunning) {
+                    timerAnchorRunning = false;
+                    timerAnchorAt = millis();
+                }
+        if (isClockRunning) {
+            timerAnchorMs = (uint32_t)vMin * 60000UL +
+                            (uint32_t)vSec * 1000UL + (uint32_t)vHund * 10UL;
+        }
+        timerAnchorRunning = isClockRunning;
+        timerAnchorAt = millis();
+        timerAnchorInitialized = true;
+        dataChanged = true;
+        return;
+    }
+
+    if (mainType == EVENT_TIMER) {
+        uint8_t h = subData & 0xFF;
+        uint8_t s = (subData >> 8) & 0xFF;
+        uint8_t m = (subData >> 16) & 0x0F;
+        // FencingTimer uses 100 as a top-of-second sentinel while setting
+        // minutes or seconds. It is not one extra second.
+        if (h > 99) h = 0;
+        uint32_t receivedMs = (uint32_t)m * 60000UL +
+                              (uint32_t)s * 1000UL + (uint32_t)h * 10UL;
+        uint32_t projectedMs = timerAnchorRunning
+            ? (timerAnchorMs > (millis() - timerAnchorAt)
+                   ? timerAnchorMs - (millis() - timerAnchorAt) : 0)
+            : timerAnchorMs;
+        long timerDifference = (long)receivedMs - (long)projectedMs;
+        if (!timerAnchorInitialized || !timerAnchorRunning ||
+            timerDifference < -1500L) {
+            timerAnchorMs = receivedMs;
+            timerAnchorAt = millis();
+            timerAnchorInitialized = true;
+        }
+        timerAnchorRunning = isClockRunning;
+        if (timerDifference <= 0L || !timerAnchorRunning) {
+            vMin = m; vSec = s; vHund = h;
+        }
+    }
+    dataChanged = true;
+}
+
+uint16_t uartCrc16(const uint8_t *data, size_t length) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= data[i];
+        for (uint8_t bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1) ? static_cast<uint16_t>((crc >> 1) ^ 0xA001)
+                            : static_cast<uint16_t>(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+void processWiredFrames() {
+    while (WiredSerial.available()) {
+        uint8_t byte = static_cast<uint8_t>(WiredSerial.read());
+        switch (uartParserState) {
+        case 0:
+            uartParserState = byte == 0xA5 ? 1 : 0;
+            break;
+        case 1:
+            uartParserState = byte == 0x5A ? 2 : 0;
+            break;
+        case 2:
+            uartFrameLength = byte;
+            uartFrameIndex = 0;
+            uartParserState = uartFrameLength == sizeof(struct_message) ? 3 : 0;
+            break;
+        case 3:
+            uartFrame[uartFrameIndex++] = byte;
+            if (uartFrameIndex >= uartFrameLength) {
+                uartParserState = 4;
+                uartFrameIndex = 0;
+            }
+            break;
+        case 4:
+            uartFrameCrc = byte;
+            uartParserState = 5;
+            break;
+        case 5:
+            uartFrameCrc |= static_cast<uint16_t>(byte) << 8;
+            if (uartFrameCrc == uartCrc16(uartFrame, uartFrameLength)) {
+                OnDataRecv(nullptr, uartFrame, uartFrameLength);
+            } else {
+                Serial.println("[UART] CRC error");
+            }
+            uartParserState = 0;
+            break;
+        }
+    }
+}
+
+void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreColor, uint8_t score, uint8_t yellow, uint8_t red, uint8_t pCard, bool isLeft, unsigned long currentMillis) {
+    const int edgeStripWidth = 12;
+    const int leftX = 0;
+    const int rightX = 128 - edgeStripWidth;
+
+    if (white) {
+        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, ColorWhite);
+        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, ColorWhite);
+    } else if (colorLight) {
+        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, lightColor);
+        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, lightColor);
+    } else {
+        if (pCard > 0) {
+            dma_display->setFont(nullptr);
+            dma_display->setTextSize(1);
+            dma_display->setTextColor(pCard == 1 ? ColorYellow : ColorRed);
+            int pX = isLeft ? 3 : 120;
+            dma_display->setCursor(pX, 2);
+            dma_display->print("P");
+        }
+
+        if (state.prioState != 0) {
+            dma_display->setFont(nullptr);
+            dma_display->setTextSize(1);
+            dma_display->setTextColor(ColorGreen);
+
+            bool showThisSide = false;
+            if (currentMillis - prioAnimStartTime < PRIO_ANIM_DURATION) {
+                bool showLeftThisFrame = ((currentMillis - prioAnimStartTime) / 100) % 2 == 0;
+                showThisSide = (isLeft && showLeftThisFrame) || (!isLeft && !showLeftThisFrame);
+            } else {
+                showThisSide = (isLeft && state.prioState == 1) || (!isLeft && state.prioState == 2);
+            }
+
+            if (showThisSide) {
+                int priX = isLeft ? 9 : 102;
+                dma_display->setCursor(priX, 2);
+                dma_display->print("PRI");
+            }
+        }
+
+        dma_display->setFont(&FreeSansBold18pt7b);
+        dma_display->setTextSize(1);
+        dma_display->setTextColor(scoreColor);
+
+        String scoreStr = String(score);
+        int16_t x1, y1;
+        uint16_t w, h;
+        dma_display->getTextBounds(scoreStr, 0, 0, &x1, &y1, &w, &h);
+
+        int areaLeft  = isLeft ? 14 : 93;
+        int areaWidth = 21;
+        int startX = areaLeft + (areaWidth - w) / 2 - x1;
+
+        if (startX < 0) startX = 0;
+        if (startX + w > 127) startX = 127 - w;
+
+        dma_display->setCursor(startX, 41);
+        dma_display->print(scoreStr);
+
+        dma_display->setFont(nullptr);
+    }
+}
+
+void drawLowerBoutInfoScrolling(uint8_t boutNum, const char* stageName, const char* fLeft, const char* fRight) {
+    uint16_t dimWhite = dma_display->color565(120, 120, 120);
+    dma_display->setFont(nullptr);
+    dma_display->setTextSize(1);
+    dma_display->setTextColor(dimWhite);
+    dma_display->setTextWrap(false);
+
+    // Temporarily disabled for layout check: this black band can visually cover the name/card overlap.
+    // dma_display->fillRect(0, 47, 128, 16, ColorBlack);
+
+    String leftName = String(fLeft);
+    String rightName = String(fRight);
+
+    int16_t x1, y1;
+    uint16_t leftW, leftH, rightW, rightH;
+    dma_display->getTextBounds(leftName.c_str(), 0, 0, &x1, &y1, &leftW, &leftH);
+    dma_display->getTextBounds(rightName.c_str(), 0, 0, &x1, &y1, &rightW, &rightH);
+
+    int leftX = 4;
+    int rightX = 128 - rightW - 4;
+
+    dma_display->setCursor(leftX, 54);
+    dma_display->print(leftName);
+
+    dma_display->setCursor(rightX, 54);
+    dma_display->print(rightName);
+}
+
+void setup() {
+    Serial.begin(115200);
+    // UART is disabled for the ESP-NOW-only test. Restore these lines when
+    // the wired fallback is needed:
+    // WiredSerial.begin(115200, SERIAL_8N1, 46, 45);
+    // Serial.println("[UART] Wired scoring input ready RX=IO46 TX=IO45");
+    setupAudio();
+    loadBoutInfo(currentBoutIndex);
+
+    HUB75_I2S_CFG::i2s_pins _pins = {
+        R1_PIN, G1_PIN, B1_PIN, R2_PIN, G2_PIN, B2_PIN,
+        A_PIN, B_PIN, C_PIN, D_PIN, E_PIN,
+        LAT_PIN, OE_PIN, CLK_PIN
+    };
+
+    HUB75_I2S_CFG mxconfig(PANEL_RES_X, PANEL_RES_Y, PANEL_CHAIN, _pins);
+
+    mxconfig.driver = HUB75_I2S_CFG::SHIFTREG;
+    mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_16M;
+    mxconfig.min_refresh_rate = 240;
+    mxconfig.double_buff = true;
+    mxconfig.clkphase = false;
+
+    dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+    
+    if (!dma_display->begin()) {
+        Serial.println("DMA Allocation Failed! Fallback to single buffer mode...");
+        mxconfig.double_buff = false;
+        dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+        dma_display->begin();
+    }
+    
+    dma_display->setBrightness8(255);
+
+    #if TWO_BOARDS_MODE
+      // The installed library supports chained panels directly without a setPanelOffset call.
+      // We rely on the chain configuration to build the 128x64 logical canvas.
+    #endif
+
+    ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
+    ColorGreen  = dma_display->color565(0, 255, 0); ColorWhite  = dma_display->color565(255, 255, 255);
+    ColorYellow = dma_display->color565(255, 255, 0);ColorOrange = dma_display->color565(255, 128, 0);
+    ColorCyan   = dma_display->color565(0, 255, 255);ColorBlue   = dma_display->color565(0, 0, 255);
+
+    preferences.begin("fencing", false);
+    target_piste_ID = preferences.getInt("piste_id", 1);
+    preferences.end();
+    if (target_piste_ID < 1 || target_piste_ID > 200) {
+        target_piste_ID = 1;
+    }
+
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("Fencing-Repeater-Setup", nullptr, 5);
+    esp_wifi_start();
+    esp_wifi_set_channel(5, WIFI_SECOND_CHAN_NONE);
+
+    ws.onEvent(onWsEvent);
+    server.addHandler(&ws);
+
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send_P(200, "text/html", PAGE_DASHBOARD);
+    });
+
+    server.on("/pool", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send_P(200, "text/html", PAGE_POOL_MATRIX);
+    });
+
+    // Endpoint providing bout schedule array to front-end UI
+    server.on("/get_bouts", HTTP_GET, [](AsyncWebServerRequest *request){
+        String json = "[";
+        for (size_t i = 0; i < TOTAL_BOUTS; i++) {
+            json += "{\"id\":" + String(i) + ",";
+            json += "\"boutNumber\":" + String(boutSchedule[i].boutNumber) + ",";
+            json += "\"fencerLeft\":\"" + String(boutSchedule[i].fencerLeft) + "\",";
+            json += "\"fencerRight\":\"" + String(boutSchedule[i].fencerRight) + "\"}";
+            if (i < TOTAL_BOUTS - 1) json += ",";
+        }
+        json += "]";
+        request->send(200, "application/json", json);
+    });
+
+    // Endpoint processing manual click selections from front-end
+    server.on("/select_bout", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (request->hasParam("id")) {
+            int selectedIndex = request->getParam("id")->value().toInt();
+            if (selectedIndex >= 0 && selectedIndex < (int)TOTAL_BOUTS) {
+                loadBoutInfo(selectedIndex);
+                request->send(200, "text/plain", "OK");
+                return;
+            }
+        }
+        request->send(400, "text/plain", "Invalid Bout Index");
+    });
+
+    server.on("/set_piste", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (request->hasParam("piste")) {
+            int requestedPiste = request->getParam("piste")->value().toInt();
+            if (setTargetPiste(requestedPiste)) {
+                request->send(200, "text/plain",
+                              "Piste ID changed to " + String(target_piste_ID));
+                return;
+            }
+        }
+        request->send(400, "text/plain", "Invalid piste ID; use 1-200");
+    });
+
+
+    server.begin();
+
+    if (esp_now_init() == ESP_OK) {
+        esp_now_register_recv_cb(OnDataRecv);
+    }
+}
+
+void runCentralAudioEngine() {
+    static enum { STATE_SILENT, STATE_HIT_TONE, STATE_TIMEOUT_LOCK, STATE_GAME_END, STATE_REMOTE_BEEP } soundState = STATE_SILENT;
+    static unsigned long stateTimer = 0;
+    static bool lastFrameLightsActive = false;
+
+    noInterrupts();
+    bool currentLightsActive = vLeftLight || vRightLight || vLeftWhite || vRightWhite;
+    bool matchEnded = (vMin == 0 && vSec == 0 && vHund == 0 && isClockRunning);
+    bool rTrigger = remoteBuzzerTriggered;
+    uint32_t rFreq = remoteBuzzerFreq;
+    uint32_t rDur = remoteBuzzerDuration;
+    if (rTrigger) remoteBuzzerTriggered = false;
+    interrupts();
+
+    switch (soundState) {
+        case STATE_SILENT:
+            if (matchEnded) {
+                triggerManualBuzzer(424, 2000);
+                stateTimer = millis();
+                soundState = STATE_GAME_END;
+            }
+            else if (currentLightsActive && !lastFrameLightsActive) {
+                Serial.println("[AUDIO] HIT LIGHT TRIGGER");
+                triggerManualBuzzer(1000, 2000);
+                stateTimer = millis();
+                soundState = STATE_HIT_TONE;
+            }
+            else if (rTrigger) {
+                triggerManualBuzzer(rFreq, rDur);
+                stateTimer = millis() + rDur;
+                soundState = STATE_REMOTE_BEEP;
+            }
+            break;
+
+        case STATE_HIT_TONE:
+            if (millis() - stateTimer >= 2000) {
+                setHardwareBuzzerState(1000, false);
+                soundState = STATE_TIMEOUT_LOCK;
+            }
+            if (!currentLightsActive) {
+                setHardwareBuzzerState(1000, false);
+                soundState = STATE_SILENT;
+            }
+            break;
+
+        case STATE_TIMEOUT_LOCK:
+            if (!currentLightsActive) {
+                soundState = STATE_SILENT;
+            }
+            break;
+
+        case STATE_GAME_END:
+            if (millis() - stateTimer >= 2000) {
+                setHardwareBuzzerState(850, false);
+                soundState = STATE_TIMEOUT_LOCK;
+            }
+            break;
+
+        case STATE_REMOTE_BEEP:
+            if (millis() >= stateTimer) {
+                setHardwareBuzzerState(1000, false);
+                soundState = STATE_SILENT;
+            }
+            break;
+    }
+
+    lastFrameLightsActive = currentLightsActive;
+}
+
+void loop() {
+    unsigned long currentMillis = millis();
+
+    // UART disabled for ESP-NOW-only operation.
+    // processWiredFrames();
+
+    ws.cleanupClients();
+    runCentralAudioEngine();
+
+    if (currentMillis - lastWsBroadcastTime >= 100) {
+        lastWsBroadcastTime = currentMillis;
+        broadcastStateWebSocket();
+    }
+
+    if (currentMillis - lastDisplayRefreshTime >= 40) {
+        lastDisplayRefreshTime = currentMillis;
+        bool localRunning = false;
+        bool localUw2fActive = false;
+        uint16_t matrixUw2fSeconds = 0;
+
+        static uint8_t lastLeftP = 0;
+        static uint8_t lastRightP = 0;
+
+        dma_display->flipDMABuffer();
+        dma_display->fillScreen(ColorBlack);
+
+        if (dataChanged) {
+            noInterrupts();
+            state.leftScore = vLeftScore; state.rightScore = vRightScore;
+            state.min = vMin; state.sec = vSec; state.hund = vHund;
+            state.round = vRound; state.totalRounds = vTotalRounds;
+            state.leftLight = vLeftLight; state.rightLight = vRightLight;
+            state.leftWhite = vLeftWhite; state.rightWhite = vRightWhite;
+            state.leftYellow = vLeftYellow; state.rightYellow = vRightYellow;
+            state.leftRed = vLeftRed; state.rightRed = vRightRed;
+            state.leftP = vLeftP; state.rightP = vRightP;
+            state.weapon = vWeapon;
+
+            if (vPrioState != lastSettledPrio) {
+                if (vPrioState != 0) prioAnimStartTime = currentMillis;
+                lastSettledPrio = vPrioState;
+            }
+
+            state.prioState = vPrioState;
+            localRunning = isClockRunning;
+            localUw2fActive = uw2fActive;
+            dataChanged = false;
+            interrupts();
+
+            // Advance bout automatically at 00:00 end of match
+            if (state.min == 0 && state.sec == 0 && state.hund == 0) {
+                if (!boutFinishedHandled) {
+                    advanceToNextBout();
+                    boutFinishedHandled = true;
+                }
+            } else {
+                boutFinishedHandled = false;
+            }
+
+            int currentTotalSec = (state.min * 60) + state.sec;
+            int lastTotalSec = (lastTrackedMinutes * 60) + lastTrackedSeconds;
+
+            if (currentTotalSec != lastTotalSec) {
+                if (localRunning && localUw2fActive) {
+                    int diff = lastTotalSec - currentTotalSec;
+                    if (diff > 0 && diff <= 10) localNonCombatSeconds += diff;
+                } else if (!localUw2fActive) {
+                    localNonCombatSeconds = 0;
+                }
+                lastTrackedMinutes = state.min; lastTrackedSeconds = state.sec;
+            }
+
+            if (state.leftLight || state.rightLight || state.leftWhite || state.rightWhite ||
+                (state.min == 3 && state.sec == 0) || !localUw2fActive ||
+                state.leftP != lastLeftP || state.rightP != lastRightP) {
+                localNonCombatSeconds = 0;
+            }
+            lastLeftP = state.leftP; lastRightP = state.rightP;
+        }
+
+        noInterrupts();
+        matrixUw2fSeconds = vUw2fSeconds;
+        bool matrixUw2fActive = uw2fActive;
+        interrupts();
+
+        if (timerAnchorInitialized) {
+            uint32_t elapsedMs = currentMillis - timerAnchorAt;
+            uint32_t displayMs = timerAnchorRunning
+                ? (timerAnchorMs > elapsedMs ? timerAnchorMs - elapsedMs : 0)
+                : timerAnchorMs;
+            state.min = displayMs / 60000UL;
+            state.sec = (displayMs % 60000UL) / 1000UL;
+            state.hund = (displayMs % 1000UL) / 10UL;
+        }
+
+        drawSide(state.leftWhite, state.leftLight, ColorRed, ColorRed, state.leftScore, state.leftYellow, state.leftRed, state.leftP, true, currentMillis);
+        drawSide(state.rightWhite, state.rightLight, ColorGreen, ColorGreen, state.rightScore, state.rightYellow, state.rightRed, state.rightP, false, currentMillis);
+
+        int currentTotalSec = (state.min * 60) + state.sec;
+        bool blinkState = (currentMillis % 1000) < 500;
+
+        dma_display->setFont(nullptr);
+        dma_display->setTextSize(1);
+        dma_display->setTextColor(ColorWhite);
+
+        if (state.weapon == WEAPON_MASK_FOIL) {
+            dma_display->setCursor(53, 6);
+            dma_display->print("FOIL");
+        } else if (state.weapon == WEAPON_MASK_SABRE) {
+            dma_display->setCursor(51, 6);
+            dma_display->print("SABR");
+        } else if (state.weapon == WEAPON_MASK_EPEE) {
+            dma_display->setCursor(53, 6);
+            dma_display->print("EPEE");
+        }
+
+        dma_display->setTextColor(ColorOrange);
+        dma_display->setCursor(54, 26); dma_display->printf("%d", state.min);
+        if (blinkState) {
+            dma_display->drawPixel(60, 28, ColorOrange);
+            dma_display->drawPixel(60, 31, ColorOrange);
+        }
+        dma_display->setCursor(64, 26); dma_display->printf("%02d", state.sec);
+
+        String pisteLabel = "P" + String(target_piste_ID);
+        int16_t pisteX1, pisteY1;
+        uint16_t pisteWidth, pisteHeight;
+        dma_display->setTextColor(ColorWhite);
+        dma_display->getTextBounds(pisteLabel, 0, 0, &pisteX1, &pisteY1,
+                       &pisteWidth, &pisteHeight);
+        dma_display->setCursor((128 - pisteWidth) / 2 - pisteX1 + 2, 35);
+        dma_display->print(pisteLabel);
+
+        dma_display->setTextColor(ColorCyan);
+        dma_display->setCursor(56, 16);
+        dma_display->printf("%d/%d", state.round, state.totalRounds);
+
+        if (state.leftYellow > 0) dma_display->fillRect(28, 45, 3, 5, ColorYellow);
+        if (state.leftRed > 0)    dma_display->fillRect(32, 45, 3, 5, ColorRed);
+        if (state.rightRed > 0)   dma_display->fillRect(94, 45, 3, 5, ColorRed);
+        if (state.rightYellow > 0)dma_display->fillRect(98, 45, 3, 5, ColorYellow);
+
+        if (matrixUw2fActive) {
+            dma_display->setFont(nullptr);
+            dma_display->setTextSize(1);
+
+            if (matrixUw2fSeconds >= 51) {
+                if (blinkState) {
+                    dma_display->setTextColor(ColorRed);
+                    dma_display->setCursor(57, 46);
+                    dma_display->printf("U%02d", matrixUw2fSeconds);
+                }
+            }
+            else if (matrixUw2fSeconds >= 10) {
+                uint32_t milestone = (matrixUw2fSeconds / 10) * 10;
+                dma_display->setTextColor(ColorBlue);
+                dma_display->setCursor(57, 46);
+                dma_display->printf("U%02d", milestone);
+            }
+            else {
+                dma_display->setTextColor(ColorBlue);
+                dma_display->setCursor(54, 46);
+                dma_display->print("UW2F");
+            }
+        }
+        else {
+            dma_display->setFont(nullptr);
+            dma_display->setTextSize(1);
+            dma_display->setTextColor(ColorWhite);
+        }
+
+        // Disable the redundant start banner entirely so the lower scrolling bout/fencer info remains the only text in that footer band.
+        if (false && isSequenceActive) {
+            unsigned long elapsed = currentMillis - sequenceStartTime;
+            dma_display->fillRect(15, 0, 34, 18, ColorBlack);
+
+            if (elapsed < 800) {
+                dma_display->setTextColor(ColorYellow);
+                dma_display->setCursor(10, 0);
+                dma_display->print("En Garde");
+            }
+            else if (elapsed < 1600) {
+                dma_display->setTextColor(ColorBlue);
+                dma_display->setCursor(16, 0);
+                dma_display->print("Prets?");
+            }
+            else if (elapsed < 2500) {
+                dma_display->setTextColor(ColorGreen);
+                dma_display->setCursor(19, 0);
+                dma_display->print("ALLEZ!");
+
+                if (!sequenceBuzzerSounded) {
+                    setHardwareBuzzerState(1200, true);
+                    sequenceBuzzerSounded = true;
+                }
+            }
+            else {
+                setHardwareBuzzerState(1000, false);
+                isSequenceActive = false;
+            }
+        }
+
+        drawLowerBoutInfoScrolling(state.boutNumber, state.stageLabel, state.fencerLeft, state.fencerRight);
+    }
+}
