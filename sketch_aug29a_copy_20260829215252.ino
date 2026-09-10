@@ -1,5 +1,7 @@
 #include "web_page.h"
 #include "bout_info.h"
+#include "device_config.h"
+#include "pool_config.h"
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSansBold9pt7b.h>
@@ -111,6 +113,8 @@ typedef struct struct_message {
 Preferences preferences;
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
+DeviceConfig deviceConfig;
+PoolConfig poolConfig;
 
 int target_piste_ID = 1;
 
@@ -805,10 +809,22 @@ void setup() {
 
     preferences.begin("fencing", false);
     target_piste_ID = preferences.getInt("piste_id", 1);
+    loadDeviceConfig(preferences, deviceConfig);
+    loadPoolConfig(preferences, poolConfig);
     preferences.end();
     if (target_piste_ID < 1 || target_piste_ID > 200) {
         target_piste_ID = 1;
     }
+
+    Serial.printf("[CONFIG] role=%s device=%u master=%u piste=%d\n",
+                  deviceRoleName(deviceConfig.role),
+                  deviceConfig.deviceId,
+                  deviceConfig.masterId,
+                  target_piste_ID);
+    Serial.printf("[POOL] id=%s fencers=%u pistes=%u\n",
+                  poolConfig.poolId,
+                  poolConfig.fencerCount,
+                  poolConfig.pisteCount);
 
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("Fencing-Repeater-Setup", nullptr, 5);
@@ -824,6 +840,10 @@ void setup() {
 
     server.on("/pool", HTTP_GET, [](AsyncWebServerRequest *request){
         request->send_P(200, "text/html", PAGE_POOL_MATRIX);
+    });
+
+    server.on("/master", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send_P(200, "text/html", PAGE_MASTER_CONTROL);
     });
 
     // Endpoint providing bout schedule array to front-end UI
@@ -863,6 +883,153 @@ void setup() {
             }
         }
         request->send(400, "text/plain", "Invalid piste ID; use 1-200");
+    });
+
+    server.on("/device_config", HTTP_GET, [](AsyncWebServerRequest *request){
+        String json = "{\"role\":\"" + String(deviceRoleName(deviceConfig.role)) +
+                      "\",\"deviceId\":" + String(deviceConfig.deviceId) +
+                      ",\"masterId\":" + String(deviceConfig.masterId) +
+                      ",\"pisteId\":" + String(target_piste_ID) + "}";
+        request->send(200, "application/json", json);
+    });
+
+    server.on("/set_device_config", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("role") || !request->hasParam("device") ||
+            !request->hasParam("master")) {
+            request->send(400, "text/plain", "role, device, and master are required");
+            return;
+        }
+
+        int deviceId = request->getParam("device")->value().toInt();
+        int masterId = request->getParam("master")->value().toInt();
+        if (deviceId < 1 || deviceId > 200 || masterId < 1 || masterId > 200) {
+            request->send(400, "text/plain", "device and master IDs must be between 1 and 200");
+            return;
+        }
+
+        deviceConfig.role = deviceRoleFromName(request->getParam("role")->value());
+        deviceConfig.deviceId = static_cast<uint16_t>(deviceId);
+        deviceConfig.masterId = static_cast<uint16_t>(masterId);
+
+        preferences.begin("fencing", false);
+        saveDeviceConfig(preferences, deviceConfig);
+        preferences.end();
+
+        Serial.printf("[CONFIG] saved role=%s device=%u master=%u; restart required\n",
+                      deviceRoleName(deviceConfig.role),
+                      deviceConfig.deviceId,
+                      deviceConfig.masterId);
+        request->send(200, "text/plain", "Device configuration saved; restart required");
+    });
+
+    server.on("/pool_config", HTTP_GET, [](AsyncWebServerRequest *request){
+        String json = "{\"poolId\":\"" + String(poolConfig.poolId) +
+                      "\",\"fencerCount\":" + String(poolConfig.fencerCount) +
+                      ",\"pisteCount\":" + String(poolConfig.pisteCount) +
+                      ",\"pisteIds\":[";
+        for (uint8_t index = 0; index < poolConfig.pisteCount; ++index) {
+            if (index > 0) json += ",";
+            json += String(poolConfig.pisteIds[index]);
+        }
+        json += "]}";
+        request->send(200, "application/json", json);
+    });
+
+    server.on("/fencers", HTTP_GET, [](AsyncWebServerRequest *request){
+        String json = "[";
+        for (uint8_t fencerId = 1; fencerId <= poolConfig.fencerCount; ++fencerId) {
+            preferences.begin("fencing", true);
+            String name = preferences.getString((String("fencer_") + fencerId).c_str(),
+                                                String("Fencer ") + fencerId);
+            preferences.end();
+            name.replace("\\", "\\\\");
+            name.replace("\"", "\\\"");
+            if (fencerId > 1) json += ",";
+            json += "{\"id\":" + String(fencerId) +
+                    ",\"name\":\"" + name + "\"}";
+        }
+        json += "]";
+        request->send(200, "application/json", json);
+    });
+
+    server.on("/set_fencer", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("id") || !request->hasParam("name")) {
+            request->send(400, "text/plain", "id and name are required");
+            return;
+        }
+
+        int fencerId = request->getParam("id")->value().toInt();
+        String name = request->getParam("name")->value();
+        name.trim();
+        if (fencerId < 1 || fencerId > poolConfig.fencerCount) {
+            request->send(400, "text/plain", "invalid fencer ID");
+            return;
+        }
+        if (name.length() == 0 || name.length() > 31) {
+            request->send(400, "text/plain", "name must contain 1 to 31 characters");
+            return;
+        }
+
+        preferences.begin("fencing", false);
+        preferences.putString((String("fencer_") + fencerId).c_str(), name);
+        preferences.end();
+        request->send(200, "text/plain", "Fencer name saved");
+    });
+
+    server.on("/set_pool_config", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("pool") || !request->hasParam("fencers") ||
+            !request->hasParam("pistes")) {
+            request->send(400, "text/plain", "pool, fencers, and pistes are required");
+            return;
+        }
+
+        int fencerCount = request->getParam("fencers")->value().toInt();
+        String pisteList = request->getParam("pistes")->value();
+        if (fencerCount < MIN_POOL_FENCERS || fencerCount > MAX_POOL_FENCERS) {
+            request->send(400, "text/plain", "fencers must be between 3 and 32");
+            return;
+        }
+
+        uint16_t requestedPistes[MAX_POOL_PISTES] = {};
+        uint8_t requestedCount = 0;
+        int start = 0;
+        while (start <= pisteList.length() && requestedCount < MAX_POOL_PISTES) {
+            int separator = pisteList.indexOf(',', start);
+            if (separator < 0) separator = pisteList.length();
+            int pisteId = pisteList.substring(start, separator).toInt();
+            if (pisteId < 1 || pisteId > 200) {
+                request->send(400, "text/plain", "piste IDs must be between 1 and 200");
+                return;
+            }
+            requestedPistes[requestedCount++] = static_cast<uint16_t>(pisteId);
+            start = separator + 1;
+            if (separator == pisteList.length()) break;
+        }
+
+        if (requestedCount == 0 || requestedCount > fencerCount / 2) {
+            request->send(400, "text/plain", "too many pistes for this number of fencers");
+            return;
+        }
+
+        PoolConfig candidate = poolConfig;
+        String poolId = request->getParam("pool")->value();
+        poolId.trim();
+        if (poolId.length() == 0 || poolId.length() >= sizeof(candidate.poolId)) {
+            request->send(400, "text/plain", "pool ID must contain 1 to 7 characters");
+            return;
+        }
+        poolId.toCharArray(candidate.poolId, sizeof(candidate.poolId));
+        candidate.fencerCount = static_cast<uint8_t>(fencerCount);
+        if (!setPoolPistes(candidate, requestedPistes, requestedCount)) {
+            request->send(400, "text/plain", "invalid or duplicate piste selection");
+            return;
+        }
+
+        poolConfig = candidate;
+        preferences.begin("fencing", false);
+        savePoolConfig(preferences, poolConfig);
+        preferences.end();
+        request->send(200, "text/plain", "Pool configuration saved");
     });
 
 

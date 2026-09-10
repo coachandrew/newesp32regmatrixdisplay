@@ -126,6 +126,21 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       <input type="number" id="piste-input" min="1" max="200" value="1">
       <button class="btn btn-save" onclick="savePiste()">Save</button>
     </div>
+
+    <div class="config-section">
+      <span>Device role: </span>
+      <select id="device-role">
+        <option value="STANDALONE">Standalone</option>
+        <option value="MASTER">Master</option>
+        <option value="SLAVE">Slave</option>
+      </select>
+      <span>Device ID: </span>
+      <input type="number" id="device-id" min="1" max="200" value="1">
+      <span>Master ID: </span>
+      <input type="number" id="master-id" min="1" max="200" value="1">
+      <button class="btn btn-save" onclick="saveDeviceConfig()">Save</button>
+      <div id="device-config-status" style="margin-top:6px;color:#8b949e;font-size:12px;"></div>
+    </div>
   </div>
 
   <script>
@@ -197,9 +212,43 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           alert("Could not save the piste ID");
         });
     }
+    function loadDeviceConfig() {
+      fetch("/device_config")
+        .then(function(response) { return response.json(); })
+        .then(function(config) {
+          document.getElementById('device-role').value = config.role;
+          document.getElementById('device-id').value = config.deviceId;
+          document.getElementById('master-id').value = config.masterId;
+        })
+        .catch(function() {
+          document.getElementById('device-config-status').innerText = "Could not load device configuration";
+        });
+    }
+    function saveDeviceConfig() {
+      var role = document.getElementById('device-role').value;
+      var deviceId = Number(document.getElementById('device-id').value);
+      var masterId = Number(document.getElementById('master-id').value);
+      if (!Number.isInteger(deviceId) || deviceId < 1 || deviceId > 200 ||
+          !Number.isInteger(masterId) || masterId < 1 || masterId > 200) {
+        document.getElementById('device-config-status').innerText = "IDs must be between 1 and 200";
+        return;
+      }
+      fetch("/set_device_config?role=" + encodeURIComponent(role) +
+            "&device=" + deviceId + "&master=" + masterId)
+        .then(function(response) {
+          if (!response.ok) throw new Error("request failed");
+          return response.text();
+        })
+        .then(function(message) {
+          document.getElementById('device-config-status').innerText = message;
+        })
+        .catch(function() {
+          document.getElementById('device-config-status').innerText = "Could not save device configuration";
+        });
+    }
     document.addEventListener('click', requestFullscreen, { once: true });
     document.addEventListener('touchstart', requestFullscreen, { once: true });
-    window.onload = connect;
+    window.onload = function() { connect(); loadDeviceConfig(); };
   </script>
 </body>
 </html>
@@ -1102,6 +1151,382 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
   changePoolSize();
   connectWS();
 </script>
+</body>
+</html>
+)html";
+
+// ================= MASTER CONTROL PAGE =================
+const char PAGE_MASTER_CONTROL[] PROGMEM = R"html(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Master Pool Control</title>
+  <style>
+    :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#f0f6fc; --muted:#8b949e; --blue:#58a6ff; --green:#3fb950; --yellow:#d29922; --red:#f85149; }
+    * { box-sizing:border-box; }
+    html, body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
+    .container { width:min(100%, 1000px); margin:0 auto; padding:18px; }
+    .header { display:flex; justify-content:space-between; align-items:center; gap:16px; border-bottom:1px solid var(--border); padding-bottom:14px; margin-bottom:14px; }
+    h1, h2 { margin:0; color:var(--blue); }
+    h1 { font-size:clamp(22px,4vw,32px); }
+    h2 { font-size:18px; margin-bottom:14px; }
+    .nav-link { color:var(--blue); font-weight:bold; text-decoration:none; white-space:nowrap; }
+    .panel { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:18px; margin-bottom:14px; }
+    .status { color:var(--muted); font-size:13px; margin-top:12px; min-height:18px; }
+    .status.ok { color:var(--green); }
+    .status.error { color:var(--red); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }
+    label { display:flex; flex-direction:column; gap:6px; color:var(--muted); font-size:13px; font-weight:bold; }
+    input { width:100%; background:var(--bg); border:1px solid var(--border); color:var(--text); border-radius:6px; padding:9px; font-size:16px; }
+    .pistes { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:10px; }
+    .piste { display:flex; flex-direction:row; align-items:center; gap:8px; padding:10px; border:1px solid var(--border); border-radius:6px; color:var(--text); background:var(--bg); cursor:pointer; }
+    .piste input { width:auto; }
+    .actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:16px; }
+    button { border:0; border-radius:6px; padding:10px 16px; font-size:15px; font-weight:bold; cursor:pointer; background:var(--green); color:#08110a; }
+    button.secondary { background:#21262d; border:1px solid var(--border); color:var(--text); }
+    .summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+    .metric { border-left:3px solid var(--blue); padding:8px 10px; background:var(--bg); }
+    .metric strong { display:block; font-size:21px; color:var(--text); }
+    .metric span { color:var(--muted); font-size:12px; }
+    .roster { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-top:14px; }
+    .fencer-name { display:grid; grid-template-columns:42px 1fr; align-items:center; gap:8px; }
+    .fencer-number { color:var(--blue); font-size:13px; font-weight:bold; text-align:right; }
+    .schedule { overflow-x:auto; margin-top:14px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { border:1px solid var(--border); padding:8px; text-align:left; white-space:nowrap; }
+    th { background:#21262d; color:var(--blue); }
+    .flight-title { color:var(--yellow); font-weight:bold; margin-top:18px; }
+    .matrix-wrap { overflow-x:auto; margin-top:14px; }
+    .matrix-table th, .matrix-table td { text-align:center; min-width:58px; }
+    .matrix-table .name-cell { text-align:left; min-width:150px; }
+    .matrix-blocked { background:var(--bg); }
+    .result-win { color:var(--green); font-weight:bold; }
+    .result-loss { color:var(--red); }
+    .note { color:var(--muted); line-height:1.5; font-size:14px; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <div class="header">
+      <div>
+        <h1>Master Pool Control</h1>
+        <div id="role-status" class="status">Loading device configuration...</div>
+      </div>
+      <a class="nav-link" href="/">Dashboard</a>
+    </div>
+
+    <section class="panel">
+      <h2>Pool Configuration</h2>
+      <div class="grid">
+        <label>Pool ID
+          <input id="pool-id" maxlength="7" value="P1">
+        </label>
+        <label>Number of fencers
+          <input id="fencer-count" type="number" min="3" max="32" value="5" oninput="updateRecommendation()">
+        </label>
+      </div>
+      <p class="note">Select the actual piste IDs that will participate in this pool. The selected count cannot exceed half the number of fencers.</p>
+      <div id="piste-list" class="pistes"></div>
+      <div class="summary">
+        <div class="metric"><strong id="selected-count">0</strong><span>Selected pistes</span></div>
+        <div class="metric"><strong id="recommended-count">1</strong><span>Recommended pistes</span></div>
+        <div class="metric"><strong id="bout-count">0</strong><span>Total pool bouts</span></div>
+        <div class="metric"><strong id="flight-estimate">0</strong><span>Minimum flight estimate</span></div>
+      </div>
+      <h2 style="margin-top:22px;">Fencer Names</h2>
+      <p class="note">Use stable fencer numbers for scheduling. Names can be changed here and are saved to this master.</p>
+      <div id="roster" class="roster"></div>
+      <div class="actions">
+        <button onclick="saveFencerNames()">Save Fencer Names</button>
+      </div>
+      <div id="roster-status" class="status"></div>
+      <div class="actions">
+        <button onclick="savePoolConfiguration()">Save Pool Configuration</button>
+        <button onclick="generateSchedule()">Generate Schedule</button>
+        <button class="secondary" onclick="loadConfiguration()">Reload</button>
+        <button class="secondary" onclick="resetGeneratedSchedule()">Reset Schedule</button>
+      </div>
+      <div id="pool-status" class="status"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Round-Robin Schedule</h2>
+      <p class="note">This generates the planned flights locally from the saved roster and selected pistes. Starting the pool and sending assignments to piste nodes will be added next.</p>
+      <div id="schedule-summary" class="status">No schedule generated.</div>
+      <div id="schedule-view" class="schedule"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Live Pool Results</h2>
+      <p class="note">This standings matrix is preserved with the schedule and will update from accepted piste results when master/slave transport is connected.</p>
+      <div id="matrix-summary" class="status">No results yet.</div>
+      <div id="live-matrix" class="matrix-wrap"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Current State</h2>
+      <p class="note">The master scheduler and piste registration are the next implementation stage. This page currently stores and validates the pool setup without changing the existing standalone bout flow.</p>
+      <div id="current-config" class="status">Loading...</div>
+    </section>
+  </main>
+
+  <script>
+    var MAX_PISTES = 5;
+    var SCHEDULE_STORAGE_KEY = 'openpiste_master_schedule_v1';
+    var generatedSchedule = null;
+    function recommendedPistes(fencers) {
+      if (fencers <= 6) return 1;
+      if (fencers <= 10) return 2;
+      if (fencers <= 16) return 3;
+      if (fencers <= 24) return 4;
+      return 5;
+    }
+    function updateRecommendation() {
+      var fencers = Number(document.getElementById('fencer-count').value) || 0;
+      var recommended = Math.min(recommendedPistes(fencers), Math.floor(fencers / 2));
+      var selected = document.querySelectorAll('#piste-list input:checked').length;
+      document.getElementById('recommended-count').innerText = recommended;
+      document.getElementById('selected-count').innerText = selected;
+      document.getElementById('bout-count').innerText = fencers >= 2 ? (fencers * (fencers - 1) / 2) : 0;
+      document.getElementById('flight-estimate').innerText = selected > 0 && fencers > 1 ? Math.ceil((fencers * (fencers - 1) / 2) / selected) : 0;
+    }
+    function renderPistes(selectedIds) {
+      var selected = (selectedIds || []).map(Number);
+      var html = '';
+      for (var pisteId = 1; pisteId <= MAX_PISTES; pisteId++) {
+        var checked = selected.indexOf(pisteId) >= 0 ? ' checked' : '';
+        html += '<label class="piste"><input type="checkbox" value="' + pisteId + '"' + checked + ' onchange="updateRecommendation()"> Piste ' + pisteId + '</label>';
+      }
+      document.getElementById('piste-list').innerHTML = html;
+      updateRecommendation();
+    }
+    function setStatus(elementId, message, isError) {
+      var element = document.getElementById(elementId);
+      element.innerText = message;
+      element.className = 'status ' + (isError ? 'error' : 'ok');
+    }
+    function renderRoster(fencers) {
+      var html = '';
+      (fencers || []).forEach(function(fencer) {
+        html += '<label class="fencer-name"><span class="fencer-number">#' + fencer.id + '</span>' +
+          '<input maxlength="31" data-fencer-id="' + fencer.id + '" value="' + escapeHtml(fencer.name) + '"></label>';
+      });
+      document.getElementById('roster').innerHTML = html;
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function loadRoster() {
+      return fetch('/fencers').then(function(response) { return response.json(); }).then(function(fencers) { renderRoster(fencers); });
+    }
+    function saveFencerNames() {
+      var fields = Array.from(document.querySelectorAll('[data-fencer-id]'));
+      Promise.all(fields.map(function(field) {
+        var name = field.value.trim();
+        if (!name || name.length > 31) return Promise.reject(new Error('invalid name'));
+        return fetch('/set_fencer?id=' + field.dataset.fencerId + '&name=' + encodeURIComponent(name))
+          .then(function(response) { if (!response.ok) throw new Error('request failed'); });
+      })).then(function() {
+        setStatus('roster-status', 'Fencer names saved.', false);
+      }).catch(function() {
+        setStatus('roster-status', 'Each fencer name must contain 1-31 characters.', true);
+      });
+    }
+    function getRosterFromPage() {
+      return Array.from(document.querySelectorAll('[data-fencer-id]')).map(function(field) {
+        return { id: Number(field.dataset.fencerId), name: field.value.trim() || ('Fencer ' + field.dataset.fencerId) };
+      });
+    }
+    function generatePairings(fencerCount) {
+      var slots = fencerCount % 2 === 0 ? fencerCount : fencerCount + 1;
+      var players = [];
+      for (var id = 1; id <= slots; id++) players.push(id);
+      var pairings = [];
+      for (var round = 0; round < slots - 1; round++) {
+        var roundPairs = [];
+        for (var index = 0; index < slots / 2; index++) {
+          var left = players[index];
+          var right = players[slots - 1 - index];
+          if (left <= fencerCount && right <= fencerCount) roundPairs.push([left, right]);
+        }
+        pairings.push(roundPairs);
+        players = [players[0], players[slots - 1]].concat(players.slice(1, slots - 1));
+      }
+      return pairings;
+    }
+    function generateSchedule() {
+      var fencerCount = Number(document.getElementById('fencer-count').value);
+      var pisteIds = Array.from(document.querySelectorAll('#piste-list input:checked')).map(function(input) { return Number(input.value); });
+      var roster = getRosterFromPage();
+      if (!Number.isInteger(fencerCount) || fencerCount < 3 || roster.length !== fencerCount) {
+        setStatus('pool-status', 'Save the pool configuration and fencer names first.', true); return;
+      }
+      if (pisteIds.length === 0 || pisteIds.length > Math.floor(fencerCount / 2)) {
+        setStatus('pool-status', 'Select valid pistes before generating the schedule.', true); return;
+      }
+
+      var rounds = generatePairings(fencerCount);
+      var flights = [];
+      var boutId = 1;
+      rounds.forEach(function(roundPairs) {
+        var remaining = roundPairs.slice();
+        while (remaining.length > 0) {
+          var used = {};
+          var flightBouts = [];
+          for (var index = 0; index < remaining.length && flightBouts.length < pisteIds.length; index++) {
+            var pair = remaining[index];
+            if (used[pair[0]] || used[pair[1]]) continue;
+            used[pair[0]] = true;
+            used[pair[1]] = true;
+            flightBouts.push({ id: boutId++, left: pair[0], right: pair[1], piste: pisteIds[flightBouts.length] });
+          }
+          flightBouts.forEach(function(bout) {
+            var position = remaining.findIndex(function(pair) { return pair[0] === bout.left && pair[1] === bout.right; });
+            if (position >= 0) remaining.splice(position, 1);
+          });
+          flights.push(flightBouts);
+        }
+      });
+
+      var names = {};
+      roster.forEach(function(fencer) { names[fencer.id] = fencer.name; });
+      generatedSchedule = {
+        poolId: document.getElementById('pool-id').value.trim(),
+        fencerCount: fencerCount,
+        pisteIds: pisteIds,
+        fencers: roster,
+        flights: flights,
+        results: {}
+      };
+      saveGeneratedSchedule();
+      renderGeneratedSchedule();
+      setStatus('pool-status', 'Schedule generated and saved. It will survive refresh.', false);
+    }
+    function saveGeneratedSchedule() {
+      if (generatedSchedule) localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(generatedSchedule));
+    }
+    function loadGeneratedSchedule() {
+      try {
+        var saved = localStorage.getItem(SCHEDULE_STORAGE_KEY);
+        generatedSchedule = saved ? JSON.parse(saved) : null;
+      } catch (error) {
+        generatedSchedule = null;
+      }
+      renderGeneratedSchedule();
+    }
+    function resetGeneratedSchedule() {
+      if (!generatedSchedule) {
+        setStatus('pool-status', 'There is no generated schedule to reset.', true);
+        return;
+      }
+      if (!window.confirm('Reset the generated schedule and all saved results? This cannot be undone.')) return;
+      generatedSchedule = null;
+      localStorage.removeItem(SCHEDULE_STORAGE_KEY);
+      renderGeneratedSchedule();
+      setStatus('pool-status', 'Schedule reset by administrator.', false);
+    }
+    function renderGeneratedSchedule() {
+      if (!generatedSchedule || !generatedSchedule.flights) {
+        document.getElementById('schedule-summary').innerText = 'No schedule generated.';
+        document.getElementById('schedule-view').innerHTML = '';
+        renderLiveMatrix();
+        return;
+      }
+      var names = {};
+      (generatedSchedule.fencers || []).forEach(function(fencer) { names[fencer.id] = fencer.name; });
+      var html = '';
+      generatedSchedule.flights.forEach(function(flight, flightIndex) {
+        html += '<div class="flight-title">Flight ' + (flightIndex + 1) + '</div><table><thead><tr><th>Bout</th><th>Piste</th><th>Left fencer</th><th>Right fencer</th><th>Status</th></tr></thead><tbody>';
+        flight.forEach(function(bout) {
+          var result = generatedSchedule.results && generatedSchedule.results[bout.id];
+          var status = result ? 'COMPLETE ' + result.left + ' - ' + result.right : 'PLANNED';
+          html += '<tr><td>' + bout.id + '</td><td>' + bout.piste + '</td><td>#' + bout.left + ' ' + escapeHtml(names[bout.left]) + '</td><td>#' + bout.right + ' ' + escapeHtml(names[bout.right]) + '</td><td>' + status + '</td></tr>';
+        });
+        html += '</tbody></table>';
+      });
+      document.getElementById('schedule-view').innerHTML = html;
+      var totalBouts = generatedSchedule.flights.reduce(function(total, flight) { return total + flight.length; }, 0);
+      document.getElementById('schedule-summary').innerText = 'Saved schedule: ' + totalBouts + ' bouts in ' + generatedSchedule.flights.length + ' flights using pistes ' + generatedSchedule.pisteIds.join(', ') + '.';
+      renderLiveMatrix();
+    }
+    function renderLiveMatrix() {
+      var container = document.getElementById('live-matrix');
+      if (!generatedSchedule || !generatedSchedule.fencers) {
+        container.innerHTML = '';
+        document.getElementById('matrix-summary').innerText = 'No results yet.';
+        return;
+      }
+      var fencers = generatedSchedule.fencers;
+      var stats = {};
+      fencers.forEach(function(fencer) { stats[fencer.id] = { wins:0, matches:0, ts:0, tr:0, results:{} }; });
+      (generatedSchedule.flights || []).forEach(function(flight) {
+        flight.forEach(function(bout) {
+          var result = generatedSchedule.results && generatedSchedule.results[bout.id];
+          if (!result) return;
+          var left = stats[bout.left];
+          var right = stats[bout.right];
+          left.matches++; right.matches++;
+          left.ts += Number(result.left); left.tr += Number(result.right);
+          right.ts += Number(result.right); right.tr += Number(result.left);
+          if (result.left > result.right) { left.wins++; left.results[bout.right] = 'V' + result.left; right.results[bout.left] = 'D' + result.right; }
+          else if (result.right > result.left) { right.wins++; right.results[bout.left] = 'V' + result.right; left.results[bout.right] = 'D' + result.left; }
+        });
+      });
+      var html = '<table class="matrix-table"><thead><tr><th>#</th><th class="name-cell">Fencer</th>';
+      fencers.forEach(function(fencer) { html += '<th>' + fencer.id + '</th>'; });
+      html += '<th>V</th><th>V/M</th><th>TS</th><th>TR</th><th>Ind</th></tr></thead><tbody>';
+      fencers.forEach(function(fencer) {
+        var stat = stats[fencer.id];
+        html += '<tr><td>' + fencer.id + '</td><td class="name-cell">' + escapeHtml(fencer.name) + '</td>';
+        fencers.forEach(function(opponent) {
+          if (fencer.id === opponent.id) html += '<td class="matrix-blocked"></td>';
+          else { var value = stat.results[opponent.id] || ''; var css = value.charAt(0) === 'V' ? 'result-win' : (value.charAt(0) === 'D' ? 'result-loss' : ''); html += '<td class="' + css + '">' + value + '</td>'; }
+        });
+        var index = stat.ts - stat.tr;
+        html += '<td><b>' + stat.wins + '</b></td><td>' + (stat.matches ? (stat.wins / stat.matches).toFixed(2) : '0.00') + '</td><td>' + stat.ts + '</td><td>' + stat.tr + '</td><td>' + (index > 0 ? '+' : '') + index + '</td></tr>';
+      });
+      container.innerHTML = html + '</tbody></table>';
+      var completed = Object.keys(generatedSchedule.results || {}).length;
+      document.getElementById('matrix-summary').innerText = completed + ' completed results of ' + statsTotalBouts() + ' scheduled bouts.';
+    }
+    function statsTotalBouts() {
+      return (generatedSchedule.flights || []).reduce(function(total, flight) { return total + flight.length; }, 0);
+    }
+    function loadConfiguration() {
+      Promise.all([fetch('/pool_config').then(function(response) { return response.json(); }), fetch('/device_config').then(function(response) { return response.json(); }), loadRoster()])
+        .then(function(values) {
+          var pool = values[0];
+          var device = values[1];
+          document.getElementById('pool-id').value = pool.poolId;
+          document.getElementById('fencer-count').value = pool.fencerCount;
+          renderPistes(pool.pisteIds);
+          document.getElementById('current-config').innerText = 'Pool ' + pool.poolId + ': ' + pool.fencerCount + ' fencers, pistes ' + pool.pisteIds.join(', ') + '.';
+          document.getElementById('role-status').innerText = 'Device role: ' + device.role + ' | Device ' + device.deviceId + ' | Master ' + device.masterId;
+          if (device.role !== 'MASTER') setStatus('role-status', 'Device role is ' + device.role + '. Configure this device as MASTER before using this page.', true);
+          loadGeneratedSchedule();
+        })
+        .catch(function() { setStatus('pool-status', 'Could not load configuration.', true); });
+    }
+    function savePoolConfiguration() {
+      var poolId = document.getElementById('pool-id').value.trim();
+      var fencers = Number(document.getElementById('fencer-count').value);
+      var selected = Array.from(document.querySelectorAll('#piste-list input:checked')).map(function(input) { return input.value; });
+      if (!poolId || poolId.length > 7 || !Number.isInteger(fencers) || fencers < 3 || fencers > 32) {
+        setStatus('pool-status', 'Enter a pool ID and 3-32 fencers.', true); return;
+      }
+      if (selected.length === 0 || selected.length > Math.floor(fencers / 2)) {
+        setStatus('pool-status', 'Select between 1 and floor(fencers / 2) pistes.', true); return;
+      }
+      fetch('/set_pool_config?pool=' + encodeURIComponent(poolId) + '&fencers=' + fencers + '&pistes=' + selected.join(','))
+        .then(function(response) { if (!response.ok) throw new Error('request failed'); return response.text(); })
+        .then(function(message) { setStatus('pool-status', message, false); loadConfiguration(); })
+        .catch(function() { setStatus('pool-status', 'Could not save pool configuration.', true); });
+    }
+    renderPistes([1]);
+    loadConfiguration();
+  </script>
 </body>
 </html>
 )html";
