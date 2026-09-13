@@ -4,6 +4,7 @@
 #include "pool_config.h"
 #include "DisplayBoutProtocol.h"
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
+#include "ESP32-VirtualMatrixPanel-I2S-DMA.h"
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
@@ -20,16 +21,20 @@
 #include "freertos/task.h"
 #include <math.h>
 
-#define TWO_BOARDS_MODE true
+#define TWO_BY_TWO_PANELS true
 
-#if TWO_BOARDS_MODE
-  #define PANEL_CHAIN 2
+#if TWO_BY_TWO_PANELS
+    #define PANEL_CHAIN 4
+    #define PANEL_VIRTUAL_ROWS 2
+    #define PANEL_VIRTUAL_COLS 2
 #else
-  #define PANEL_CHAIN 1
+    #define PANEL_CHAIN 2
+    #define PANEL_VIRTUAL_ROWS 1
+    #define PANEL_VIRTUAL_COLS 2
 #endif
 
 #define PANEL_RES_X 64
-#define PANEL_RES_Y 64
+#define PANEL_RES_Y 32
 
 // ====================== AUDIO PINS ======================
 #define SDA_PIN 47
@@ -46,12 +51,12 @@
 // ========================================================
 
 // ================= ESP32-S3 HUB75 DEFAULT PINS =================
-#define R1_PIN 6
+#define R1_PIN 4
 #define G1_PIN 5
-#define B1_PIN 4
-#define R2_PIN 16
+#define B1_PIN 6
+#define R2_PIN 7
 #define G2_PIN 15
-#define B2_PIN 7
+#define B2_PIN 16
 
 #define A_PIN  18
 #define B_PIN  8
@@ -64,7 +69,8 @@
 #define CLK_PIN 41
 // ===============================================================
 
-MatrixPanel_I2S_DMA *dma_display = nullptr;
+MatrixPanel_I2S_DMA *dma_hardware = nullptr;
+VirtualMatrixPanel *dma_display = nullptr;
 static i2s_chan_handle_t tx_chan = NULL;
 
 static TaskHandle_t audioTaskHandle = NULL;
@@ -809,20 +815,22 @@ void setup() {
     mxconfig.double_buff = true;
     mxconfig.clkphase = false;
 
-    dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+        dma_hardware = new MatrixPanel_I2S_DMA(mxconfig);
     
-    if (!dma_display->begin()) {
+        if (!dma_hardware->begin()) {
         Serial.println("DMA Allocation Failed! Fallback to single buffer mode...");
         mxconfig.double_buff = false;
-        dma_display = new MatrixPanel_I2S_DMA(mxconfig);
-        dma_display->begin();
+                dma_hardware = new MatrixPanel_I2S_DMA(mxconfig);
+                dma_hardware->begin();
     }
     
-    dma_display->setBrightness8(255);
+        dma_hardware->setBrightness8(255);
+        dma_display = new VirtualMatrixPanel(
+                *dma_hardware, PANEL_VIRTUAL_ROWS, PANEL_VIRTUAL_COLS,
+                PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
 
-    #if TWO_BOARDS_MODE
-      // The installed library supports chained panels directly without a setPanelOffset call.
-      // We rely on the chain configuration to build the 128x64 logical canvas.
+        #if TWO_BY_TWO_PANELS
+            // Four 64x32 panels are mapped as a 2x2 virtual 128x64 display.
     #endif
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
