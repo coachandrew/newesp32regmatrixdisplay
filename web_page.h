@@ -170,7 +170,7 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           document.getElementById('round').innerText = data.round + "/" + data.totalRounds;
           document.getElementById('piste-display').innerText = data.piste;
           var pisteInput = document.getElementById('piste-input');
-          if (document.activeElement !== pisteInput) {
+          if (document.activeElement !== pisteInput && !window.pisteSaveInProgress) {
             pisteInput.value = data.piste;
           }
 
@@ -193,6 +193,7 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       };
     }
     function sendBuzz() { if (ws && ws.readyState === WebSocket.OPEN) ws.send("BUZZ"); }
+    window.pisteSaveInProgress = false;
     function savePiste() {
       var pisteVal = document.getElementById('piste-input').value;
       var requestedPiste = Number(pisteVal);
@@ -200,6 +201,7 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
         alert("Piste ID must be between 1 and 200");
         return;
       }
+      window.pisteSaveInProgress = true;
       fetch("/set_piste?piste=" + requestedPiste)
         .then(function(response) {
           if (!response.ok) throw new Error("request failed");
@@ -210,6 +212,9 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
         })
         .catch(function() {
           alert("Could not save the piste ID");
+        })
+        .finally(function() {
+          window.pisteSaveInProgress = false;
         });
     }
     function loadDeviceConfig() {
@@ -219,6 +224,10 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           document.getElementById('device-role').value = config.role;
           document.getElementById('device-id').value = config.deviceId;
           document.getElementById('master-id').value = config.masterId;
+          if (Number.isInteger(Number(config.pisteId)) &&
+              Number(config.pisteId) >= 1 && Number(config.pisteId) <= 200) {
+            document.getElementById('piste-input').value = config.pisteId;
+          }
         })
         .catch(function() {
           document.getElementById('device-config-status').innerText = "Could not load device configuration";

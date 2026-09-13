@@ -2,6 +2,7 @@
 #include "bout_info.h"
 #include "device_config.h"
 #include "pool_config.h"
+#include "DisplayBoutProtocol.h"
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSansBold9pt7b.h>
@@ -45,12 +46,12 @@
 // ========================================================
 
 // ================= ESP32-S3 HUB75 DEFAULT PINS =================
-#define R1_PIN 4
+#define R1_PIN 6
 #define G1_PIN 5
-#define B1_PIN 6
-#define R2_PIN 7
+#define B1_PIN 4
+#define R2_PIN 16
 #define G2_PIN 15
-#define B2_PIN 16
+#define B2_PIN 7
 
 #define A_PIN  18
 #define B_PIN  8
@@ -386,9 +387,21 @@ bool setTargetPiste(int requestedPiste) {
     preferences.begin("fencing", false);
     preferences.putInt("piste_id", target_piste_ID);
     preferences.end();
+    startPisteAccessPoint();
     Serial.printf("[PISTE] Piste ID changed to %d and saved\n", target_piste_ID);
     dataChanged = true;
     return true;
+}
+
+void startPisteAccessPoint() {
+    String ssid = "Fencing_Piste_";
+    if (target_piste_ID < 10) ssid += '0';
+    ssid += String(target_piste_ID);
+
+    WiFi.softAPdisconnect(true);
+    WiFi.softAP(ssid.c_str(), nullptr, 5);
+    esp_wifi_set_channel(5, WIFI_SECOND_CHAN_NONE);
+    Serial.printf("[WIFI] SSID=%s channel=5\n", ssid.c_str());
 }
 
 void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
@@ -440,12 +453,24 @@ void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingDat
 #else
 void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
 #endif
+    if (len == sizeof(DisplayBout::Message)) {
+        DisplayBout::Message displayMessage;
+        memcpy(&displayMessage, incomingData, sizeof(displayMessage));
+        if (DisplayBout::isValid(displayMessage) &&
+            displayMessage.targetPisteId == target_piste_ID) {
+            applyBoutDisplayInfo(displayMessage.boutId, String(displayMessage.stage),
+                                 String(displayMessage.leftName),
+                                 String(displayMessage.rightName));
+        }
+        return;
+    }
     if (len != sizeof(struct_message)) return;
     struct_message msg;
     memcpy(&msg, incomingData, sizeof(msg));
 
-    if (msg.piste_ID != target_piste_ID) return;
     if (msg.type != EVENT) return;
+
+    if (msg.piste_ID != target_piste_ID) return;
     if (!acceptEventMessageNumber(msg.messagenumber)) return;
 
     if (!isPeerRegistered && mac_addr != nullptr) {
@@ -672,16 +697,16 @@ void processWiredFrames() {
 }
 
 void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreColor, uint8_t score, uint8_t yellow, uint8_t red, uint8_t pCard, bool isLeft, unsigned long currentMillis) {
-    const int edgeStripWidth = 12;
-    const int leftX = 0;
-    const int rightX = 128 - edgeStripWidth;
+    const int edgeStripWidth = 18;
+    const int leftX = 1;
+    const int rightX = 128 - 1 - edgeStripWidth;
 
     if (white) {
-        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, ColorWhite);
-        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, ColorWhite);
+        if (isLeft) dma_display->fillRect(leftX, 1, edgeStripWidth, 40, ColorWhite);
+        else        dma_display->fillRect(rightX, 1, edgeStripWidth, 40, ColorWhite);
     } else if (colorLight) {
-        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, lightColor);
-        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, lightColor);
+        if (isLeft) dma_display->fillRect(leftX, 1, edgeStripWidth, 40, lightColor);
+        else        dma_display->fillRect(rightX, 1, edgeStripWidth, 40, lightColor);
     } else {
         if (pCard > 0) {
             dma_display->setFont(nullptr);
@@ -765,10 +790,8 @@ void drawLowerBoutInfoScrolling(uint8_t boutNum, const char* stageName, const ch
 
 void setup() {
     Serial.begin(115200);
-    // UART is disabled for the ESP-NOW-only test. Restore these lines when
-    // the wired fallback is needed:
-    // WiredSerial.begin(115200, SERIAL_8N1, 46, 45);
-    // Serial.println("[UART] Wired scoring input ready RX=IO46 TX=IO45");
+    WiredSerial.begin(115200, SERIAL_8N1, 46, 45);
+    Serial.println("[UART] Wired scoring input ready RX=IO46 TX=IO45");
     setupAudio();
     loadBoutInfo(currentBoutIndex);
 
@@ -827,9 +850,7 @@ void setup() {
                   poolConfig.pisteCount);
 
     WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP("Fencing-Repeater-Setup", nullptr, 5);
-    esp_wifi_start();
-    esp_wifi_set_channel(5, WIFI_SECOND_CHAN_NONE);
+    startPisteAccessPoint();
 
     ws.onEvent(onWsEvent);
     server.addHandler(&ws);
@@ -1112,8 +1133,7 @@ void runCentralAudioEngine() {
 void loop() {
     unsigned long currentMillis = millis();
 
-    // UART disabled for ESP-NOW-only operation.
-    // processWiredFrames();
+    processWiredFrames();
 
     ws.cleanupClients();
     runCentralAudioEngine();
