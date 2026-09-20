@@ -4,7 +4,6 @@
 #include "pool_config.h"
 #include "DisplayBoutProtocol.h"
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
-#include "ESP32-VirtualMatrixPanel-I2S-DMA.h"
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
@@ -21,20 +20,16 @@
 #include "freertos/task.h"
 #include <math.h>
 
-#define TWO_BY_TWO_PANELS true
+#define TWO_BOARDS_MODE true
 
-#if TWO_BY_TWO_PANELS
-    #define PANEL_CHAIN 4
-    #define PANEL_VIRTUAL_ROWS 2
-    #define PANEL_VIRTUAL_COLS 2
+#if TWO_BOARDS_MODE
+  #define PANEL_CHAIN 2
 #else
-    #define PANEL_CHAIN 2
-    #define PANEL_VIRTUAL_ROWS 1
-    #define PANEL_VIRTUAL_COLS 2
+  #define PANEL_CHAIN 1
 #endif
 
 #define PANEL_RES_X 64
-#define PANEL_RES_Y 32
+#define PANEL_RES_Y 64
 
 // ====================== AUDIO PINS ======================
 #define SDA_PIN 47
@@ -69,8 +64,7 @@
 #define CLK_PIN 41
 // ===============================================================
 
-MatrixPanel_I2S_DMA *dma_hardware = nullptr;
-VirtualMatrixPanel *dma_display = nullptr;
+MatrixPanel_I2S_DMA *dma_display = nullptr;
 static i2s_chan_handle_t tx_chan = NULL;
 
 static TaskHandle_t audioTaskHandle = NULL;
@@ -107,6 +101,7 @@ typedef struct struct_message {
 #define EVENT_WS2812_AUTOREF_MODE          0x08060003
 #define EVENT_WS2812_ENGARDE_PRETS_ALLEZ   0x08060000
 #define EVENT_WS2812_WARNING               0x08060001
+#define EVENT_MATRIX_ALLEZ                  0x080A0000
 
 #define WEAPON_MASK_FOIL        0x00000001
 #define WEAPON_MASK_EPEE        0x00000002
@@ -128,6 +123,7 @@ int target_piste_ID = 1;
 bool isSequenceActive = false;
 unsigned long sequenceStartTime = 0;
 bool sequenceBuzzerSounded = false;
+unsigned long allezUntilMs = 0;
 
 // ================= BOUT & FENCER SCHEDULE =================
 const Bout boutSchedule[] = {
@@ -405,9 +401,9 @@ void startPisteAccessPoint() {
     ssid += String(target_piste_ID);
 
     WiFi.softAPdisconnect(true);
-    WiFi.softAP(ssid.c_str(), nullptr, 5);
-    esp_wifi_set_channel(5, WIFI_SECOND_CHAN_NONE);
-    Serial.printf("[WIFI] SSID=%s channel=5\n", ssid.c_str());
+    WiFi.softAP(ssid.c_str(), nullptr, 11);
+    esp_wifi_set_channel(11, WIFI_SECOND_CHAN_NONE);
+    Serial.printf("[WIFI] SSID=%s channel=11\n", ssid.c_str());
 }
 
 void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
@@ -486,7 +482,7 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
         if (esp_now_add_peer(&peerInfo) == ESP_OK) isPeerRegistered = true;
     }
 
-    if (msg.event == EVENT_WS2812_AUTOREF_MODE || msg.event == EVENT_WS2812_ENGARDE_PRETS_ALLEZ || msg.event == EVENT_WS2812_WARNING) {
+    if (msg.event == EVENT_WS2812_ENGARDE_PRETS_ALLEZ || msg.event == EVENT_WS2812_WARNING) {
         vLeftLight = vRightLight = vLeftWhite = vRightWhite = false;
         isClockRunning = false;
         if (!isSequenceActive) {
@@ -494,6 +490,13 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
             sequenceStartTime = millis();
             sequenceBuzzerSounded = false;
         }
+        dataChanged = true;
+        return;
+    }
+
+    if (msg.event == EVENT_MATRIX_ALLEZ) {
+        allezUntilMs = millis() + 2500;
+        setHardwareBuzzerState(1200, true);
         dataChanged = true;
         return;
     }
@@ -703,16 +706,16 @@ void processWiredFrames() {
 }
 
 void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreColor, uint8_t score, uint8_t yellow, uint8_t red, uint8_t pCard, bool isLeft, unsigned long currentMillis) {
-    const int edgeStripWidth = 18;
-    const int leftX = 1;
-    const int rightX = 128 - 1 - edgeStripWidth;
+    const int edgeStripWidth = 12;
+    const int leftX = 0;
+    const int rightX = 128 - edgeStripWidth;
 
     if (white) {
-        if (isLeft) dma_display->fillRect(leftX, 1, edgeStripWidth, 40, ColorWhite);
-        else        dma_display->fillRect(rightX, 1, edgeStripWidth, 40, ColorWhite);
+        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, ColorWhite);
+        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, ColorWhite);
     } else if (colorLight) {
-        if (isLeft) dma_display->fillRect(leftX, 1, edgeStripWidth, 40, lightColor);
-        else        dma_display->fillRect(rightX, 1, edgeStripWidth, 40, lightColor);
+        if (isLeft) dma_display->fillRect(leftX, 0, edgeStripWidth, 32, lightColor);
+        else        dma_display->fillRect(rightX, 0, edgeStripWidth, 32, lightColor);
     } else {
         if (pCard > 0) {
             dma_display->setFont(nullptr);
@@ -815,22 +818,20 @@ void setup() {
     mxconfig.double_buff = true;
     mxconfig.clkphase = false;
 
-        dma_hardware = new MatrixPanel_I2S_DMA(mxconfig);
+    dma_display = new MatrixPanel_I2S_DMA(mxconfig);
     
-        if (!dma_hardware->begin()) {
+    if (!dma_display->begin()) {
         Serial.println("DMA Allocation Failed! Fallback to single buffer mode...");
         mxconfig.double_buff = false;
-                dma_hardware = new MatrixPanel_I2S_DMA(mxconfig);
-                dma_hardware->begin();
+        dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+        dma_display->begin();
     }
     
-        dma_hardware->setBrightness8(255);
-        dma_display = new VirtualMatrixPanel(
-                *dma_hardware, PANEL_VIRTUAL_ROWS, PANEL_VIRTUAL_COLS,
-                PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
+    dma_display->setBrightness8(255);
 
-        #if TWO_BY_TWO_PANELS
-            // Four 64x32 panels are mapped as a 2x2 virtual 128x64 display.
+    #if TWO_BOARDS_MODE
+      // The installed library supports chained panels directly without a setPanelOffset call.
+      // We rely on the chain configuration to build the 128x64 logical canvas.
     #endif
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
@@ -1308,8 +1309,26 @@ void loop() {
             dma_display->setTextColor(ColorWhite);
         }
 
-        // Disable the redundant start banner entirely so the lower scrolling bout/fencer info remains the only text in that footer band.
-        if (false && isSequenceActive) {
+        if (allezUntilMs > currentMillis) {
+            dma_display->fillRect(8, 0, 38, 9, ColorBlack);
+            dma_display->fillRect(82, 0, 38, 9, ColorBlack);
+            dma_display->fillRect(8, 43, 38, 9, ColorBlack);
+            dma_display->fillRect(82, 43, 38, 9, ColorBlack);
+            dma_display->setFont(nullptr);
+            dma_display->setTextSize(1);
+            dma_display->setTextColor(ColorGreen);
+            dma_display->setCursor(10, 0);
+            dma_display->print("ALLEZ!");
+            dma_display->setCursor(84, 0);
+            dma_display->print("ALLEZ!");
+            dma_display->setCursor(10, 44);
+            dma_display->print("ALLEZ!");
+            dma_display->setCursor(84, 44);
+            dma_display->print("ALLEZ!");
+        } else if (allezUntilMs != 0) {
+            setHardwareBuzzerState(1000, false);
+            allezUntilMs = 0;
+        } else if (isSequenceActive) {
             unsigned long elapsed = currentMillis - sequenceStartTime;
             dma_display->fillRect(15, 0, 34, 18, ColorBlack);
 
