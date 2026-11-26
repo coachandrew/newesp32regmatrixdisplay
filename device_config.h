@@ -10,10 +10,16 @@ enum class DeviceRole : uint8_t {
     SLAVE = 2
 };
 
+enum class NameSource : uint8_t {
+    LOCAL = 0,
+    REMOTE = 1
+};
+
 struct DeviceConfig {
     DeviceRole role = DeviceRole::STANDALONE;
     uint16_t deviceId = 1;
     uint16_t masterId = 1;
+    NameSource nameSource = NameSource::LOCAL;
 };
 
 void loadDeviceConfig(Preferences &preferences, DeviceConfig &config);

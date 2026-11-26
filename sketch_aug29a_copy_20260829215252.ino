@@ -3,12 +3,15 @@
 #include "device_config.h"
 #include "pool_config.h"
 #include "DisplayBoutProtocol.h"
+#include "MatrixUartFrame.h"
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
 #include "ESP32-VirtualMatrixPanel-I2S-DMA.h"
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans9pt7b.h>
+#include <FS.h>
+#include <SD_MMC.h>
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -16,25 +19,19 @@
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <Wire.h>
+#include <FS.h>
+#include <SD_MMC.h>
 #include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <math.h>
+#include <new>
 
-#define TWO_BY_TWO_PANELS true
-
-#if TWO_BY_TWO_PANELS
-        #define PANEL_CHAIN 4
-        #define PANEL_VIRTUAL_ROWS 2
-        #define PANEL_VIRTUAL_COLS 2
-#else
-        #define PANEL_CHAIN 2
-        #define PANEL_VIRTUAL_ROWS 1
-        #define PANEL_VIRTUAL_COLS 2
-#endif
-
-#define PANEL_RES_X 64
-#define PANEL_RES_Y 32
+#define PANEL_CHAIN 1
+#define PANEL_VIRTUAL_ROWS 1
+#define PANEL_VIRTUAL_COLS 1
+#define PANEL_RES_X 128
+#define PANEL_RES_Y 64
 
 // ====================== AUDIO PINS ======================
 #define SDA_PIN 47
@@ -102,7 +99,11 @@ typedef struct struct_message {
 #define EVENT_P_CARD            0x12000000
 #define EVENT_UW2F_TIMER        0x13000000
 #define EVENT_TIMER_STATE       0x10000000
+#define EVENT_OVERTIME_RESULT   0x23000000
 #define EVENT_STATE_CHANGED     0x40000000
+#define EVENT_MATRIX_STUDENT_COUNTER 0x50000000
+#define MATRIX_STUDENT_COUNTER_MODE_MASK 0x00800000
+#define MATRIX_STUDENT_COUNTER_SIDE_MASK 0x000003FF
 
 #define EVENT_WS2812_AUTOREF_MODE          0x08060003
 #define EVENT_WS2812_ENGARDE_PRETS_ALLEZ   0x08060000
@@ -152,6 +153,8 @@ struct PisteState {
     uint8_t leftYellow = 0, rightYellow = 0, leftRed = 0, rightRed = 0;
     uint8_t leftP = 0, rightP = 0;
     uint8_t prioState = 0;
+    uint8_t overtimeResult = 0;
+    uint8_t overtimeResultBout = 0;
     uint8_t weapon = WEAPON_MASK_EPEE;
     
     uint8_t boutNumber = 1;
@@ -168,7 +171,11 @@ volatile bool vLeftWhite = false, vRightWhite = false;
 volatile uint8_t vLeftYellow = 0, vRightYellow = 0, vLeftRed = 0, vRightRed = 0;
 volatile uint8_t vLeftP = 0, vRightP = 0;
 volatile uint8_t vPrioState = 0;
+volatile uint8_t vOvertimeResult = 0;
+volatile uint8_t vOvertimeResultBout = 0;
 volatile uint8_t vWeapon = WEAPON_MASK_EPEE;
+volatile bool vStudentCounterMode = false;
+volatile uint16_t vStudentHitsLeft = 0, vStudentHitsRight = 0;
 
 volatile bool isClockRunning = false;
 volatile bool dataChanged = true;
@@ -191,17 +198,64 @@ unsigned long lastWsBroadcastTime = 0;
 bool isPeerRegistered = false;
 long lastEventMessageNumber = -1;
 portMUX_TYPE messageFilterMux = portMUX_INITIALIZER_UNLOCKED;
-uint8_t uartFrame[sizeof(struct_message)];
-uint8_t uartFrameLength = 0;
-uint8_t uartFrameIndex = 0;
-uint16_t uartFrameCrc = 0;
-uint8_t uartParserState = 0;
+static_assert(sizeof(struct_message) == 16, "Unexpected scoring packet size");
+MatrixUartFrameParser uartParser;
+char remoteLeftName[32] = {};
+char remoteRightName[32] = {};
+uint8_t remoteNamesPresent = 0;
+uint32_t remoteNamesPiste = 0;
+uint32_t remoteNamesReceivedAt = 0;
+bool remoteNamesReceived = false;
 
 uint8_t lastSettledPrio = 0;
 unsigned long prioAnimStartTime = 0;
 const unsigned long PRIO_ANIM_DURATION = 1500;
 
 uint16_t ColorBlack, ColorRed, ColorGreen, ColorWhite, ColorYellow, ColorOrange, ColorCyan, ColorBlue;
+static constexpr char POOL_SESSION_PATH[] = "/pool-session.json";
+static constexpr char POOL_SESSION_TEMP_PATH[] = "/pool-session.tmp";
+static constexpr char POOL_SESSION_BACKUP_PATH[] = "/pool-session.bak";
+static constexpr size_t MAX_POOL_SESSION_BYTES = 128 * 1024;
+static bool sdCardReady = false;
+
+struct PoolSessionUpload {
+    File file;
+    size_t expected = 0;
+    size_t received = 0;
+    int errorCode = 0;
+    bool complete = false;
+};
+
+static bool initializeSdCard() {
+    constexpr int sdClockPin = 1;
+    constexpr int sdCommandPin = 44;
+    constexpr int sdData0Pin = 17;
+
+    pinMode(sdData0Pin, INPUT_PULLUP);
+    if (!SD_MMC.setPins(sdClockPin, sdCommandPin, sdData0Pin)) {
+        Serial.println("[SD] Could not configure SD_MMC pins");
+        return false;
+    }
+    if (!SD_MMC.begin("/sdcard", true, false)) {
+        Serial.println("[SD] Card mount failed (not formatting)");
+        return false;
+    }
+
+    const uint8_t cardType = SD_MMC.cardType();
+    if (cardType == CARD_NONE) {
+        Serial.println("[SD] No card detected");
+        SD_MMC.end();
+        return false;
+    }
+
+    const char *typeName = cardType == CARD_MMC ? "MMC" :
+                           cardType == CARD_SD ? "SDSC" :
+                           cardType == CARD_SDHC ? "SDHC" : "unknown";
+    Serial.printf("[SD] Mounted %s, %llu MB\n", typeName,
+                  static_cast<unsigned long long>(SD_MMC.cardSize() / (1024ULL * 1024ULL)));
+    return true;
+}
+
 bool acceptEventMessageNumber(long messageNumber) {
     bool accept = false;
     portENTER_CRITICAL(&messageFilterMux);
@@ -358,6 +412,8 @@ void broadcastStateWebSocket() {
     json += "\"hund\":" + String(state.hund) + ",";
     json += "\"round\":" + String(state.round) + ",";
     json += "\"totalRounds\":" + String(state.totalRounds) + ",";
+    json += "\"overtimeResult\":" + String(state.overtimeResult) + ",";
+    json += "\"overtimeResultBout\":" + String(state.overtimeResultBout) + ",";
     json += "\"leftLight\":" + String(state.leftLight ? "true" : "false") + ",";
     json += "\"rightLight\":" + String(state.rightLight ? "true" : "false") + ",";
     json += "\"leftWhite\":" + String(state.leftWhite ? "true" : "false") + ",";
@@ -507,6 +563,15 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
         return;
     }
 
+    if ((msg.event & MAIN_TYPE_MASK) == EVENT_MATRIX_STUDENT_COUNTER) {
+        uint32_t counterData = msg.event & 0x00FFFFFF;
+        vStudentCounterMode = (counterData & MATRIX_STUDENT_COUNTER_MODE_MASK) != 0;
+        vStudentHitsLeft = counterData & MATRIX_STUDENT_COUNTER_SIDE_MASK;
+        vStudentHitsRight = (counterData >> 10) & MATRIX_STUDENT_COUNTER_SIDE_MASK;
+        dataChanged = true;
+        return;
+    }
+
     uint32_t mainType = msg.event & MAIN_TYPE_MASK;
     uint32_t subData  = msg.event & 0x00FFFFFF;
 
@@ -575,6 +640,13 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
     }
 
     if (mainType == EVENT_PRIO) vPrioState = subData & 0xFF;
+    if (mainType == EVENT_OVERTIME_RESULT) {
+        uint8_t result = subData & 0xFF;
+        if (result != vOvertimeResult) {
+            vOvertimeResultBout = result ? state.boutNumber : 0;
+            vOvertimeResult = result;
+        }
+    }
 
     if (mainType == 0x21000000 || mainType == 0x22000000) {
         if (subData & 0x01) vLeftLight = true;
@@ -660,58 +732,31 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
     dataChanged = true;
 }
 
-uint16_t uartCrc16(const uint8_t *data, size_t length) {
-    uint16_t crc = 0xFFFF;
-    for (size_t i = 0; i < length; ++i) {
-        crc ^= data[i];
-        for (uint8_t bit = 0; bit < 8; ++bit) {
-            crc = (crc & 1) ? static_cast<uint16_t>((crc >> 1) ^ 0xA001)
-                            : static_cast<uint16_t>(crc >> 1);
-        }
-    }
-    return crc;
-}
-
 void processWiredFrames() {
     while (WiredSerial.available()) {
         uint8_t byte = static_cast<uint8_t>(WiredSerial.read());
-        switch (uartParserState) {
-        case 0:
-            uartParserState = byte == 0xA5 ? 1 : 0;
-            break;
-        case 1:
-            uartParserState = byte == 0x5A ? 2 : 0;
-            break;
-        case 2:
-            uartFrameLength = byte;
-            uartFrameIndex = 0;
-            uartParserState = uartFrameLength == sizeof(struct_message) ? 3 : 0;
-            break;
-        case 3:
-            uartFrame[uartFrameIndex++] = byte;
-            if (uartFrameIndex >= uartFrameLength) {
-                uartParserState = 4;
-                uartFrameIndex = 0;
+        if (!uartParser.feed(byte, millis())) continue;
+        if (uartParser.length == sizeof(struct_message)) {
+            OnDataRecv(nullptr, uartParser.frame, uartParser.length);
+        } else if (uartParser.length == sizeof(MatrixNameMessage)) {
+            MatrixNameMessage message;
+            memcpy(&message, uartParser.frame, sizeof(message));
+            if (message.version == 1 && message.pisteId == static_cast<uint32_t>(target_piste_ID) &&
+                (message.present & ~3U) == 0) {
+                memcpy(remoteLeftName, message.left, sizeof(remoteLeftName));
+                memcpy(remoteRightName, message.right, sizeof(remoteRightName));
+                remoteLeftName[sizeof(remoteLeftName) - 1] = '\0';
+                remoteRightName[sizeof(remoteRightName) - 1] = '\0';
+                remoteNamesPresent = message.present;
+                remoteNamesPiste = message.pisteId;
+                remoteNamesReceivedAt = millis();
+                remoteNamesReceived = true;
             }
-            break;
-        case 4:
-            uartFrameCrc = byte;
-            uartParserState = 5;
-            break;
-        case 5:
-            uartFrameCrc |= static_cast<uint16_t>(byte) << 8;
-            if (uartFrameCrc == uartCrc16(uartFrame, uartFrameLength)) {
-                OnDataRecv(nullptr, uartFrame, uartFrameLength);
-            } else {
-                Serial.println("[UART] CRC error");
-            }
-            uartParserState = 0;
-            break;
         }
     }
 }
 
-void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreColor, uint8_t score, uint8_t yellow, uint8_t red, uint8_t pCard, bool isLeft, unsigned long currentMillis) {
+void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreColor, uint16_t score, uint8_t yellow, uint8_t red, uint8_t pCard, bool isLeft, unsigned long currentMillis, bool studentCounterMode) {
     const int edgeStripWidth = 18;
     const int leftX = 1;
     const int rightX = 128 - 1 - edgeStripWidth;
@@ -752,7 +797,9 @@ void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreCo
             }
         }
 
-        dma_display->setFont(&FreeSansBold18pt7b);
+        dma_display->setFont(studentCounterMode && score >= 100
+                     ? &FreeSansBold9pt7b
+                     : &FreeSansBold18pt7b);
         dma_display->setTextSize(1);
         dma_display->setTextColor(scoreColor);
 
@@ -761,8 +808,8 @@ void drawSide(bool white, bool colorLight, uint16_t lightColor, uint16_t scoreCo
         uint16_t w, h;
         dma_display->getTextBounds(scoreStr, 0, 0, &x1, &y1, &w, &h);
 
-        int areaLeft  = isLeft ? 14 : 93;
-        int areaWidth = 21;
+        int areaLeft  = studentCounterMode ? (isLeft ? 8 : 72) : (isLeft ? 14 : 93);
+        int areaWidth = studentCounterMode ? 48 : 21;
         int startX = areaLeft + (areaWidth - w) / 2 - x1;
 
         if (startX < 0) startX = 0;
@@ -787,6 +834,16 @@ void drawLowerBoutInfoScrolling(uint8_t boutNum, const char* stageName, const ch
 
     String leftName = String(fLeft);
     String rightName = String(fRight);
+    if (leftName.length() > 10) {
+        size_t offset = (millis() / 400) % (leftName.length() - 10 + 4);
+        offset = offset < 2 ? 0 : min(offset - 1, leftName.length() - 10);
+        leftName = leftName.substring(offset, offset + 10);
+    }
+    if (rightName.length() > 10) {
+        size_t offset = (millis() / 400) % (rightName.length() - 10 + 4);
+        offset = offset < 2 ? 0 : min(offset - 1, rightName.length() - 10);
+        rightName = rightName.substring(offset, offset + 10);
+    }
 
     int16_t x1, y1;
     uint16_t leftW, leftH, rightW, rightH;
@@ -837,10 +894,8 @@ void setup() {
     dma_display = new VirtualMatrixPanel(
             *dma_hardware, PANEL_VIRTUAL_ROWS, PANEL_VIRTUAL_COLS,
             PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
-
-    #if TWO_BY_TWO_PANELS
-        // Four 64x32 panels are mapped as a 2x2 virtual 128x64 display.
-    #endif
+        dma_display->setRotation(2);
+    sdCardReady = initializeSdCard();
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
     ColorGreen  = dma_display->color565(0, 255, 0); ColorWhite  = dma_display->color565(255, 255, 255);
@@ -873,16 +928,135 @@ void setup() {
     server.addHandler(&ws);
 
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-        request->send_P(200, "text/html", PAGE_DASHBOARD);
+        request->send(200, "text/html",
+                      reinterpret_cast<const uint8_t *>(PAGE_DASHBOARD),
+                      sizeof(PAGE_DASHBOARD) - 1);
     });
 
     server.on("/pool", HTTP_GET, [](AsyncWebServerRequest *request){
-        request->send_P(200, "text/html", PAGE_POOL_MATRIX);
+        request->send(200, "text/html",
+                      reinterpret_cast<const uint8_t *>(PAGE_POOL_MATRIX),
+                      sizeof(PAGE_POOL_MATRIX) - 1);
     });
 
     server.on("/master", HTTP_GET, [](AsyncWebServerRequest *request){
-        request->send_P(200, "text/html", PAGE_MASTER_CONTROL);
+        request->send(200, "text/html",
+                      reinterpret_cast<const uint8_t *>(PAGE_MASTER_CONTROL),
+                      sizeof(PAGE_MASTER_CONTROL) - 1);
     });
+
+    server.on("/pool_session", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!sdCardReady) {
+            request->send(503, "text/plain", "SD card is not mounted");
+            return;
+        }
+        if (!SD_MMC.exists(POOL_SESSION_PATH)) {
+            request->send(404, "text/plain", "No saved pool session");
+            return;
+        }
+        request->send(SD_MMC, POOL_SESSION_PATH, "application/json");
+    });
+
+    server.on(
+        "/pool_session", HTTP_POST,
+        [](AsyncWebServerRequest *request) {
+            auto *upload = static_cast<PoolSessionUpload *>(request->_tempObject);
+            request->_tempObject = nullptr;
+            if (!upload) {
+                request->send(400, "text/plain", "Missing pool session body");
+                return;
+            }
+            if (upload->file)
+                upload->file.close();
+
+            if (upload->errorCode || !upload->complete) {
+                int status = upload->errorCode ? upload->errorCode : 400;
+                SD_MMC.remove(POOL_SESSION_TEMP_PATH);
+                delete upload;
+                request->send(status, "text/plain", "Pool session save failed");
+                return;
+            }
+
+            bool hadPrevious = SD_MMC.exists(POOL_SESSION_PATH);
+            if (SD_MMC.exists(POOL_SESSION_BACKUP_PATH))
+                SD_MMC.remove(POOL_SESSION_BACKUP_PATH);
+            if (hadPrevious &&
+                !SD_MMC.rename(POOL_SESSION_PATH, POOL_SESSION_BACKUP_PATH)) {
+                SD_MMC.remove(POOL_SESSION_TEMP_PATH);
+                delete upload;
+                request->send(500, "text/plain", "Could not protect previous session");
+                return;
+            }
+            if (!SD_MMC.rename(POOL_SESSION_TEMP_PATH, POOL_SESSION_PATH)) {
+                if (hadPrevious)
+                    SD_MMC.rename(POOL_SESSION_BACKUP_PATH, POOL_SESSION_PATH);
+                SD_MMC.remove(POOL_SESSION_TEMP_PATH);
+                delete upload;
+                request->send(500, "text/plain", "Could not commit pool session");
+                return;
+            }
+            if (hadPrevious)
+                SD_MMC.remove(POOL_SESSION_BACKUP_PATH);
+            delete upload;
+            request->send(200, "text/plain", "Pool session saved to SD card");
+        },
+        nullptr,
+        [](AsyncWebServerRequest *request, uint8_t *data, size_t len,
+           size_t index, size_t total) {
+            auto *upload = static_cast<PoolSessionUpload *>(request->_tempObject);
+            if (index == 0) {
+                if (upload) {
+                    if (upload->file)
+                        upload->file.close();
+                    delete upload;
+                    request->_tempObject = nullptr;
+                }
+                upload = new (std::nothrow) PoolSessionUpload();
+                if (!upload)
+                    return;
+                request->_tempObject = upload;
+                request->onDisconnect([request]() {
+                    auto *pending = static_cast<PoolSessionUpload *>(request->_tempObject);
+                    if (pending) {
+                        if (pending->file)
+                            pending->file.close();
+                        SD_MMC.remove(POOL_SESSION_TEMP_PATH);
+                        delete pending;
+                        request->_tempObject = nullptr;
+                    }
+                });
+                upload->expected = total;
+                if (!sdCardReady)
+                    upload->errorCode = 503;
+                else if (total == 0 || total > MAX_POOL_SESSION_BYTES)
+                    upload->errorCode = 413;
+                else {
+                    SD_MMC.remove(POOL_SESSION_TEMP_PATH);
+                    upload->file = SD_MMC.open(POOL_SESSION_TEMP_PATH, FILE_WRITE);
+                    if (!upload->file)
+                        upload->errorCode = 500;
+                }
+            }
+
+            if (!upload || upload->errorCode)
+                return;
+            if (index != upload->received || upload->received + len > upload->expected) {
+                upload->errorCode = 400;
+                upload->file.close();
+                return;
+            }
+            if (upload->file.write(data, len) != len) {
+                upload->errorCode = 507;
+                upload->file.close();
+                return;
+            }
+            upload->received += len;
+            if (upload->received == upload->expected) {
+                upload->file.flush();
+                upload->file.close();
+                upload->complete = true;
+            }
+        });
 
     // Endpoint providing bout schedule array to front-end UI
     server.on("/get_bouts", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -925,6 +1099,7 @@ void setup() {
 
     server.on("/device_config", HTTP_GET, [](AsyncWebServerRequest *request){
         String json = "{\"role\":\"" + String(deviceRoleName(deviceConfig.role)) +
+                      "\",\"nameSource\":\"" + String(deviceConfig.nameSource == NameSource::REMOTE ? "REMOTE" : "LOCAL") +
                       "\",\"deviceId\":" + String(deviceConfig.deviceId) +
                       ",\"masterId\":" + String(deviceConfig.masterId) +
                       ",\"pisteId\":" + String(target_piste_ID) + "}";
@@ -945,9 +1120,20 @@ void setup() {
             return;
         }
 
+        NameSource nameSource = deviceConfig.nameSource;
+        if (request->hasParam("nameSource")) {
+            String requestedSource = request->getParam("nameSource")->value();
+            if (requestedSource == "LOCAL") nameSource = NameSource::LOCAL;
+            else if (requestedSource == "REMOTE") nameSource = NameSource::REMOTE;
+            else {
+                request->send(400, "text/plain", "Invalid name source");
+                return;
+            }
+        }
         deviceConfig.role = deviceRoleFromName(request->getParam("role")->value());
         deviceConfig.deviceId = static_cast<uint16_t>(deviceId);
         deviceConfig.masterId = static_cast<uint16_t>(masterId);
+        deviceConfig.nameSource = nameSource;
 
         preferences.begin("fencing", false);
         saveDeviceConfig(preferences, deviceConfig);
@@ -1165,6 +1351,9 @@ void loop() {
         bool localRunning = false;
         bool localUw2fActive = false;
         uint16_t matrixUw2fSeconds = 0;
+        bool studentCounterMode = false;
+        uint16_t studentHitsLeft = 0;
+        uint16_t studentHitsRight = 0;
 
         static uint8_t lastLeftP = 0;
         static uint8_t lastRightP = 0;
@@ -1190,6 +1379,8 @@ void loop() {
             }
 
             state.prioState = vPrioState;
+            state.overtimeResult = vOvertimeResult;
+            state.overtimeResultBout = vOvertimeResultBout;
             localRunning = isClockRunning;
             localUw2fActive = uw2fActive;
             dataChanged = false;
@@ -1241,8 +1432,20 @@ void loop() {
             state.hund = (displayMs % 1000UL) / 10UL;
         }
 
-        drawSide(state.leftWhite, state.leftLight, ColorRed, ColorRed, state.leftScore, state.leftYellow, state.leftRed, state.leftP, true, currentMillis);
-        drawSide(state.rightWhite, state.rightLight, ColorGreen, ColorGreen, state.rightScore, state.rightYellow, state.rightRed, state.rightP, false, currentMillis);
+        noInterrupts();
+        studentCounterMode = vStudentCounterMode;
+        studentHitsLeft = vStudentHitsLeft;
+        studentHitsRight = vStudentHitsRight;
+        interrupts();
+
+        drawSide(state.leftWhite, state.leftLight, ColorRed, ColorRed,
+                 studentCounterMode ? studentHitsLeft : state.leftScore,
+                 state.leftYellow, state.leftRed, state.leftP, true,
+                 currentMillis, studentCounterMode);
+        drawSide(state.rightWhite, state.rightLight, ColorGreen, ColorGreen,
+                 studentCounterMode ? studentHitsRight : state.rightScore,
+                 state.rightYellow, state.rightRed, state.rightP, false,
+                 currentMillis, studentCounterMode);
 
         int currentTotalSec = (state.min * 60) + state.sec;
         bool blinkState = (currentMillis % 1000) < 500;
@@ -1251,7 +1454,10 @@ void loop() {
         dma_display->setTextSize(1);
         dma_display->setTextColor(ColorWhite);
 
-        if (state.weapon == WEAPON_MASK_FOIL) {
+        if (studentCounterMode) {
+            dma_display->setCursor(56, 6);
+            dma_display->print("HITS");
+        } else if (state.weapon == WEAPON_MASK_FOIL) {
             dma_display->setCursor(53, 6);
             dma_display->print("FOIL");
         } else if (state.weapon == WEAPON_MASK_SABRE) {
@@ -1281,7 +1487,11 @@ void loop() {
 
         dma_display->setTextColor(ColorCyan);
         dma_display->setCursor(56, 16);
-        dma_display->printf("%d/%d", state.round, state.totalRounds);
+        if (state.round == 255) {
+            dma_display->print("OT");
+        } else {
+            dma_display->printf("%d/%d", state.round, state.totalRounds);
+        }
 
         if (state.leftYellow > 0) dma_display->fillRect(28, 45, 3, 5, ColorYellow);
         if (state.leftRed > 0)    dma_display->fillRect(32, 45, 3, 5, ColorRed);
@@ -1366,6 +1576,14 @@ void loop() {
             }
         }
 
-        drawLowerBoutInfoScrolling(state.boutNumber, state.stageLabel, state.fencerLeft, state.fencerRight);
+        const bool remoteLink = remoteNamesReceived && remoteNamesPiste == static_cast<uint32_t>(target_piste_ID) &&
+                                millis() - remoteNamesReceivedAt < 4000;
+        const char *leftName = state.fencerLeft;
+        const char *rightName = state.fencerRight;
+        if (deviceConfig.nameSource == NameSource::REMOTE) {
+            leftName = remoteLink ? ((remoteNamesPresent & 1) && remoteLeftName[0] ? remoteLeftName : "WAITING") : "NO LINK";
+            rightName = remoteLink ? ((remoteNamesPresent & 2) && remoteRightName[0] ? remoteRightName : "WAITING") : "NO LINK";
+        }
+        drawLowerBoutInfoScrolling(state.boutNumber, state.stageLabel, leftName, rightName);
     }
 }

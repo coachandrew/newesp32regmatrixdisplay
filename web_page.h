@@ -138,6 +138,11 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       <input type="number" id="device-id" min="1" max="200" value="1">
       <span>Master ID: </span>
       <input type="number" id="master-id" min="1" max="200" value="1">
+      <label for="name-source">Name Source:</label>
+      <select id="name-source">
+        <option value="LOCAL">Matrix pool app</option>
+        <option value="REMOTE">Remote competition app</option>
+      </select>
       <button class="btn btn-save" onclick="saveDeviceConfig()">Save</button>
       <div id="device-config-status" style="margin-top:6px;color:#8b949e;font-size:12px;"></div>
     </div>
@@ -224,6 +229,7 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           document.getElementById('device-role').value = config.role;
           document.getElementById('device-id').value = config.deviceId;
           document.getElementById('master-id').value = config.masterId;
+          document.getElementById('name-source').value = config.nameSource || 'LOCAL';
           if (Number.isInteger(Number(config.pisteId)) &&
               Number(config.pisteId) >= 1 && Number(config.pisteId) <= 200) {
             document.getElementById('piste-input').value = config.pisteId;
@@ -237,13 +243,15 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       var role = document.getElementById('device-role').value;
       var deviceId = Number(document.getElementById('device-id').value);
       var masterId = Number(document.getElementById('master-id').value);
+      var nameSource = document.getElementById('name-source').value;
       if (!Number.isInteger(deviceId) || deviceId < 1 || deviceId > 200 ||
           !Number.isInteger(masterId) || masterId < 1 || masterId > 200) {
         document.getElementById('device-config-status').innerText = "IDs must be between 1 and 200";
         return;
       }
       fetch("/set_device_config?role=" + encodeURIComponent(role) +
-            "&device=" + deviceId + "&master=" + masterId)
+        "&device=" + deviceId + "&master=" + masterId +
+        "&nameSource=" + encodeURIComponent(nameSource))
         .then(function(response) {
           if (!response.ok) throw new Error("request failed");
           return response.text();
@@ -488,6 +496,95 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
   let rankedFencers = [];
   let ws;
   let eventType = "INDIVIDUAL";
+  let liveOvertimeResult = 0;
+  let liveOvertimeResultBout = 0;
+  let liveOvertimeScoreLeft = null;
+  let liveOvertimeScoreRight = null;
+  let overtimeResultConsumed = false;
+  const FENCER_NAMES_STORAGE_KEY = "openpiste_pool_fencer_names_v1";
+  const POOL_SESSION_STORAGE_KEY = "openpiste_pool_session_v1";
+  let poolSessionSaveTimer = null;
+
+  function persistPoolSession() {
+    const session = {
+      version: 1,
+      eventType: eventType,
+      poolSize: document.getElementById("pool-size-select").value,
+      fencerCount: fencers.length,
+      deMaxScore: deMaxScore,
+      cutPercent: document.getElementById("cut-percent").value,
+      fencers: fencers,
+      poolBouts: poolBouts,
+      deBouts: deBouts,
+      deRounds: deRounds,
+      currentBoutIdx: currentBoutIdx,
+      activeStage: activeStage
+    };
+    try {
+      localStorage.setItem(POOL_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } catch (error) {
+      // Keep the live pool usable when browser storage is unavailable.
+    }
+
+    clearTimeout(poolSessionSaveTimer);
+    poolSessionSaveTimer = setTimeout(function() {
+      fetch("/pool_session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(session)
+      }).catch(function(error) {
+        console.warn("Could not save pool session to matrix SD card:", error);
+      });
+    }, 750);
+  }
+
+  function restorePoolSession(serverSession) {
+    try {
+      const saved = serverSession || JSON.parse(localStorage.getItem(POOL_SESSION_STORAGE_KEY) || "null");
+      if (!saved || !Array.isArray(saved.fencers) || !Array.isArray(saved.poolBouts))
+        return false;
+      if (saved.eventType !== "INDIVIDUAL" && saved.eventType !== "TEAM")
+        return false;
+
+      eventType = saved.eventType;
+      document.getElementById("event-type-select").value = eventType;
+      document.getElementById("pool-size-select").value = String(saved.poolSize || saved.fencerCount || 5);
+      deMaxScore = saved.deMaxScore === 15 ? 15 : 10;
+      document.getElementById("de-score-select").value = String(deMaxScore);
+      document.getElementById("cut-percent").value = String(saved.cutPercent || 0);
+      fencers = saved.fencers;
+      poolBouts = saved.poolBouts;
+      deBouts = Array.isArray(saved.deBouts) ? saved.deBouts : [];
+      deRounds = Array.isArray(saved.deRounds) ? saved.deRounds : [];
+      activeStage = saved.activeStage === "DE" ? "DE" : (eventType === "TEAM" ? "TEAM" : "POOL");
+      const activeBoutCount = activeStage === "DE" ? deBouts.length : poolBouts.length;
+      currentBoutIdx = Math.min(activeBoutCount, Math.max(0, Number(saved.currentBoutIdx) || 0));
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function loadSavedFencerNames() {
+    try {
+      const savedNames = JSON.parse(localStorage.getItem(FENCER_NAMES_STORAGE_KEY) || "{}");
+      return savedNames[eventType] || {};
+    } catch (error) {
+      return {};
+    }
+  }
+
+  function persistFencerNames() {
+    try {
+      const savedNames = JSON.parse(localStorage.getItem(FENCER_NAMES_STORAGE_KEY) || "{}");
+      savedNames[eventType] = Object.fromEntries(
+        fencers.map(fencer => [fencer.id, fencer.name])
+      );
+      localStorage.setItem(FENCER_NAMES_STORAGE_KEY, JSON.stringify(savedNames));
+    } catch (error) {
+      // Keep the live page usable when browser storage is unavailable.
+    }
+  }
 
   function getCurrentScoreLimit() {
     return activeStage === "POOL" ? 5 : deMaxScore;
@@ -531,6 +628,14 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
       }
       if (data.status) return;
 
+      if (data.overtimeResult !== undefined) {
+        liveOvertimeResult = Number(data.overtimeResult);
+        liveOvertimeResultBout = Number(data.overtimeResultBout) || 0;
+        liveOvertimeScoreLeft = data.leftScore;
+        liveOvertimeScoreRight = data.rightScore;
+        if (liveOvertimeResult === 0) overtimeResultConsumed = false;
+      }
+
       if (data.leftScore !== undefined && document.getElementById('left-score')) {
         document.getElementById('left-score').value = data.leftScore;
       }
@@ -553,6 +658,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     if (activeStage === "DE") {
       updateActiveBoutUI();
     }
+    persistPoolSession();
   }
 
   function handleHostReset() {
@@ -571,11 +677,25 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     const scoreLimit = getCurrentScoreLimit();
     const clampedScore1 = clampScoreValue(score1, scoreLimit);
     const clampedScore2 = clampScoreValue(score2, scoreLimit);
+    let winnerSide = clampedScore1 > clampedScore2 ? 1 : (clampedScore2 > clampedScore1 ? 2 : 0);
+    if (eventType !== "TEAM" && winnerSide === 0) {
+      const currentBout = activeStage === "DE" ? deBouts[currentBoutIdx] : poolBouts[currentBoutIdx];
+      if (!overtimeResultConsumed && currentBout && liveOvertimeResultBout === currentBout.id &&
+          liveOvertimeScoreLeft === clampedScore1 && liveOvertimeScoreRight === clampedScore2 &&
+          (liveOvertimeResult === 1 || liveOvertimeResult === 2)) {
+        winnerSide = liveOvertimeResult;
+      }
+      if (winnerSide !== 1 && winnerSide !== 2) {
+        alert("Tied score: set priority on the FSM and confirm the bout before submitting.");
+        return;
+      }
+    }
 
     if (eventType === "TEAM") {
       if (currentBoutIdx >= poolBouts.length) return;
       poolBouts[currentBoutIdx].score1 = clampedScore1;
       poolBouts[currentBoutIdx].score2 = clampedScore2;
+      poolBouts[currentBoutIdx].winnerSide = winnerSide;
       poolBouts[currentBoutIdx].status = "completed";
       currentBoutIdx++;
       if (currentBoutIdx < poolBouts.length) {
@@ -586,6 +706,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
       if (currentBoutIdx >= poolBouts.length) return;
       poolBouts[currentBoutIdx].score1 = clampedScore1;
       poolBouts[currentBoutIdx].score2 = clampedScore2;
+      poolBouts[currentBoutIdx].winnerSide = winnerSide;
       poolBouts[currentBoutIdx].status = "completed";
 
       currentBoutIdx++;
@@ -602,24 +723,27 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
       let b = deBouts[currentBoutIdx];
       b.score1 = clampedScore1;
       b.score2 = clampedScore2;
+      b.winnerSide = winnerSide;
       b.status = "completed";
 
-      advanceDEWinner(b, clampedScore1, clampedScore2);
+      advanceDEWinner(b, clampedScore1, clampedScore2, winnerSide);
       findNextDEBout();
       renderDEBracket();
     }
 
+    overtimeResultConsumed = true;
     renderBoutList();
     updateActiveBoutUI();
+    persistPoolSession();
   }
 
-  function advanceDEWinner(b, score1, score2) {
+  function advanceDEWinner(b, score1, score2, winnerSide) {
     let rObj = deRounds[b.rIdx][b.mIdx];
     rObj.f1.score = score1;
     rObj.f2.score = score2;
     
-    let winner = score1 > score2 ? rObj.f1 : rObj.f2;
-    rObj.winner = score1 > score2 ? 1 : 2;
+    let winner = winnerSide === 1 ? rObj.f1 : rObj.f2;
+    rObj.winner = winnerSide;
 
     let nextRIdx = b.rIdx + 1;
     if (nextRIdx < deRounds.length) {
@@ -654,14 +778,22 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
   }
 
   function initFencers(count) {
+    const savedNames = loadSavedFencerNames();
     fencers = [];
-    for (let i = 1; i <= count; i++) fencers.push({ id: i, name: `Fencer ${i}` });
+    for (let i = 1; i <= count; i++) {
+      fencers.push({ id: i, name: savedNames[i] || `Fencer ${i}` });
+    }
   }
 
   function initTeamFencers() {
+    const savedNames = loadSavedFencerNames();
     fencers = [];
     for (let i = 1; i <= 6; i++) {
-      fencers.push({ id: i, team: i <= 3 ? "A" : "B", name: `Fencer ${i}` });
+      fencers.push({
+        id: i,
+        team: i <= 3 ? "A" : "B",
+        name: savedNames[i] || `Fencer ${i}`
+      });
     }
   }
 
@@ -696,11 +828,13 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     const fencer = fencers.find(f => f.id === id);
     if (fencer) {
       fencer.name = name.trim() || `Fencer ${id}`;
+      persistFencerNames();
       renderMatrix();
       renderBoutList();
       if (deRounds.length > 0) renderDEBracket();
       updateActiveBoutUI();
       syncCurrentPoolToBoard();
+      persistPoolSession();
     }
   }
 
@@ -780,6 +914,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     renderMatrix();
     renderBoutList();
     updateActiveBoutUI();
+    persistPoolSession();
     syncCurrentPoolToBoard();
   }
 
@@ -792,6 +927,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     renderMatrix();
     renderBoutList();
     updateActiveBoutUI();
+    persistPoolSession();
     syncCurrentPoolToBoard();
   }
 
@@ -802,6 +938,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
       renderMatrix();
       renderBoutList();
       updateActiveBoutUI();
+      persistPoolSession();
       syncCurrentPoolToBoard();
       return;
     }
@@ -811,6 +948,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     renderMatrix();
     renderBoutList();
     updateActiveBoutUI();
+    persistPoolSession();
     syncCurrentPoolToBoard();
   }
 
@@ -832,6 +970,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
         html += `<tr><td>A${teamA[i].id}: ${teamA[i].name}</td><td>B${teamB[i].id}: ${teamB[i].name}</td><td>${i === 0 ? `<b>${teamAScore} - ${teamBScore}</b>` : ""}</td></tr>`;
       }
       table.innerHTML = html + `</tbody>`;
+      persistPoolSession();
       return;
     }
     const n = fencers.length;
@@ -844,10 +983,13 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
         if (f1 && f2) {
           f1.ts += b.score1; f1.tr += b.score2; f1.matches++;
           f2.ts += b.score2; f2.tr += b.score1; f2.matches++;
-          if (b.score1 > b.score2) {
+          const winnerSide = b.winnerSide || (b.score1 > b.score2 ? 1 : (b.score2 > b.score1 ? 2 : 0));
+          if (winnerSide === 1) {
             f1.victories++; f1.results[f2.id] = `V${b.score1}`; f2.results[f1.id] = `D${b.score2}`;
-          } else {
+          } else if (winnerSide === 2) {
             f2.victories++; f2.results[f1.id] = `V${b.score2}`; f1.results[f2.id] = `D${b.score1}`;
+          } else {
+            f1.results[f2.id] = `?${b.score1}`; f2.results[f1.id] = `?${b.score2}`;
           }
         }
       }
@@ -886,10 +1028,12 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     });
     table.innerHTML = html + `</tbody>`;
 
-    const poolFinished = poolBouts.length > 0 && poolBouts.every(b => b.status === "completed");
-    if (poolFinished) {
+    const poolFinished = poolBouts.length > 0 && poolBouts.every(b =>
+      b.status === "completed" && (b.score1 !== b.score2 || b.winnerSide === 1 || b.winnerSide === 2));
+    if (poolFinished && deRounds.length === 0) {
       buildDEBracket(advancingCount);
     }
+    persistPoolSession();
   }
 
   function buildDEBracket(advancingCount) {
@@ -1017,6 +1161,17 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     container.innerHTML = html;
   }
 
+  function formatScheduledScore(bout) {
+    if (bout.status !== "completed") return "-";
+    if (bout.score1 === bout.score2 && bout.winnerSide === 1) {
+      return `V${bout.score1} - D${bout.score2}`;
+    }
+    if (bout.score1 === bout.score2 && bout.winnerSide === 2) {
+      return `D${bout.score1} - V${bout.score2}`;
+    }
+    return `${bout.score1} - ${bout.score2}`;
+  }
+
   function renderBoutList() {
     let tbody = document.getElementById("bout-list-body");
     let html = "";
@@ -1027,13 +1182,13 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
       const stageName = eventType === "TEAM" ? "TEAM" : "POOL";
       const f1Label = eventType === "TEAM" ? `A${b.fencer1Id}: ` : "";
       const f2Label = eventType === "TEAM" ? `B${b.fencer2Id}: ` : "";
-      html += `<tr><td><span style="color:var(--accent);">${stageName}</span></td><td>${b.id}</td><td>${f1Label}${f1 ? f1.name : ''}</td><td>${f2Label}${f2 ? f2.name : ''}</td><td>${b.status === "completed" ? b.score1 + ' - ' + b.score2 : '-'}</td><td class="status-${b.status}">${b.status.toUpperCase()}</td></tr>`;
+      html += `<tr><td><span style="color:var(--accent);">${stageName}</span></td><td>${b.id}</td><td>${f1Label}${f1 ? f1.name : ''}</td><td>${f2Label}${f2 ? f2.name : ''}</td><td>${formatScheduledScore(b)}</td><td class="status-${b.status}">${b.status.toUpperCase()}</td></tr>`;
     });
 
     deBouts.forEach(b => {
       let fname1 = getFencerNameById(b.fencer1Id) || "TBD";
       let fname2 = getFencerNameById(b.fencer2Id) || "TBD";
-      html += `<tr><td><span style="color:var(--yellow);">DE</span></td><td>${b.id}</td><td>${fname1}</td><td>${fname2}</td><td>${b.status === "completed" ? b.score1 + ' - ' + b.score2 : '-'}</td><td class="status-${b.status}">${b.status.toUpperCase()}</td></tr>`;
+      html += `<tr><td><span style="color:var(--yellow);">DE</span></td><td>${b.id}</td><td>${fname1}</td><td>${fname2}</td><td>${formatScheduledScore(b)}</td><td class="status-${b.status}">${b.status.toUpperCase()}</td></tr>`;
     });
 
     tbody.innerHTML = html;
@@ -1157,7 +1312,46 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     this.value = clampScoreValue(this.value, getCurrentScoreLimit());
   });
 
-  changePoolSize();
+  function createInitialPoolSession() {
+    eventType = "INDIVIDUAL";
+    document.getElementById("event-type-select").value = eventType;
+    const size = parseInt(document.getElementById("pool-size-select").value) || 5;
+    initFencers(size);
+    generatePoolBouts(size);
+  }
+
+  function renderPoolSession() {
+    renderFencerInputs();
+    renderMatrix();
+    if (deRounds.length > 0) renderDEBracket();
+    renderBoutList();
+    updateActiveBoutUI();
+    syncCurrentPoolToBoard();
+    persistPoolSession();
+  }
+
+  function initializePoolPage() {
+    fetch("/pool_session", { cache: "no-store" })
+      .then(function(response) {
+        if (response.status === 404 || response.status === 503)
+          return null;
+        if (!response.ok)
+          throw new Error("Could not load pool session from SD card");
+        return response.json();
+      })
+      .then(function(savedSession) {
+        if (!restorePoolSession(savedSession) && !restorePoolSession())
+          createInitialPoolSession();
+        renderPoolSession();
+      })
+      .catch(function() {
+        if (!restorePoolSession())
+          createInitialPoolSession();
+        renderPoolSession();
+      });
+  }
+
+  initializePoolPage();
   connectWS();
 </script>
 </body>
