@@ -103,6 +103,7 @@ typedef struct struct_message {
 #define EVENT_STATE_CHANGED     0x40000000
 #define EVENT_MATRIX_STUDENT_COUNTER 0x50000000
 #define MATRIX_STUDENT_COUNTER_MODE_MASK 0x00800000
+#define MATRIX_AUTO_EPEE_SCORE_MODE_MASK 0x00400000
 #define MATRIX_STUDENT_COUNTER_SIDE_MASK 0x000003FF
 
 #define EVENT_WS2812_AUTOREF_MODE          0x08060003
@@ -176,6 +177,7 @@ volatile uint8_t vOvertimeResultBout = 0;
 volatile uint8_t vWeapon = WEAPON_MASK_EPEE;
 volatile bool vStudentCounterMode = false;
 volatile uint16_t vStudentHitsLeft = 0, vStudentHitsRight = 0;
+volatile bool vAutoEpeeScoreMode = false;
 
 volatile bool isClockRunning = false;
 volatile bool dataChanged = true;
@@ -414,6 +416,8 @@ void broadcastStateWebSocket() {
     json += "\"totalRounds\":" + String(state.totalRounds) + ",";
     json += "\"overtimeResult\":" + String(state.overtimeResult) + ",";
     json += "\"overtimeResultBout\":" + String(state.overtimeResultBout) + ",";
+    json += "\"studentCounterMode\":" + String(vStudentCounterMode ? "true" : "false") + ",";
+    json += "\"autoEpeeScoreMode\":" + String(vAutoEpeeScoreMode ? "true" : "false") + ",";
     json += "\"leftLight\":" + String(state.leftLight ? "true" : "false") + ",";
     json += "\"rightLight\":" + String(state.rightLight ? "true" : "false") + ",";
     json += "\"leftWhite\":" + String(state.leftWhite ? "true" : "false") + ",";
@@ -566,6 +570,7 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
     if ((msg.event & MAIN_TYPE_MASK) == EVENT_MATRIX_STUDENT_COUNTER) {
         uint32_t counterData = msg.event & 0x00FFFFFF;
         vStudentCounterMode = (counterData & MATRIX_STUDENT_COUNTER_MODE_MASK) != 0;
+        vAutoEpeeScoreMode = (counterData & MATRIX_AUTO_EPEE_SCORE_MODE_MASK) != 0;
         vStudentHitsLeft = counterData & MATRIX_STUDENT_COUNTER_SIDE_MASK;
         vStudentHitsRight = (counterData >> 10) & MATRIX_STUDENT_COUNTER_SIDE_MASK;
         dataChanged = true;
@@ -742,15 +747,18 @@ void processWiredFrames() {
             MatrixNameMessage message;
             memcpy(&message, uartParser.frame, sizeof(message));
             if (message.version == 1 && message.pisteId == static_cast<uint32_t>(target_piste_ID) &&
-                (message.present & ~3U) == 0) {
+                (message.present & ~7U) == 0) {
                 memcpy(remoteLeftName, message.left, sizeof(remoteLeftName));
                 memcpy(remoteRightName, message.right, sizeof(remoteRightName));
                 remoteLeftName[sizeof(remoteLeftName) - 1] = '\0';
                 remoteRightName[sizeof(remoteRightName) - 1] = '\0';
-                remoteNamesPresent = message.present;
+                remoteNamesPresent = message.present & 3U;
+                vAutoEpeeScoreMode =
+                    (message.present & MATRIX_NAME_AUTO_EPEE_MODE_FLAG) != 0;
                 remoteNamesPiste = message.pisteId;
                 remoteNamesReceivedAt = millis();
                 remoteNamesReceived = true;
+                dataChanged = true;
             }
         }
     }
@@ -1354,6 +1362,7 @@ void loop() {
         bool studentCounterMode = false;
         uint16_t studentHitsLeft = 0;
         uint16_t studentHitsRight = 0;
+        bool autoEpeeScoreMode = false;
 
         static uint8_t lastLeftP = 0;
         static uint8_t lastRightP = 0;
@@ -1434,6 +1443,7 @@ void loop() {
 
         noInterrupts();
         studentCounterMode = vStudentCounterMode;
+        autoEpeeScoreMode = vAutoEpeeScoreMode;
         studentHitsLeft = vStudentHitsLeft;
         studentHitsRight = vStudentHitsRight;
         interrupts();
@@ -1457,6 +1467,9 @@ void loop() {
         if (studentCounterMode) {
             dma_display->setCursor(56, 6);
             dma_display->print("HITS");
+        } else if (autoEpeeScoreMode) {
+            dma_display->setCursor(40, 6);
+            dma_display->print("AUTO EPEE");
         } else if (state.weapon == WEAPON_MASK_FOIL) {
             dma_display->setCursor(53, 6);
             dma_display->print("FOIL");

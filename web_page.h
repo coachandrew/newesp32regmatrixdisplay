@@ -116,6 +116,7 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
 
     <div class="info-bar">
       <div>Weapon: <b id="weapon">EPEE</b></div>
+      <div>Scoring: <b id="scoring-mode">Manual</b></div>
       <div>Round: <b id="round">1/3</b></div>
     </div>
 
@@ -172,6 +173,10 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           var secStr = String(data.sec).padStart(2, '0');
           document.getElementById('timer').innerText = minStr + ":" + secStr;
           document.getElementById('weapon').innerText = data.weapon;
+          if (data.studentCounterMode !== undefined || data.autoEpeeScoreMode !== undefined) {
+            document.getElementById('scoring-mode').innerText = data.studentCounterMode
+              ? 'HITS' : (data.autoEpeeScoreMode ? 'AUTO EPEE' : 'MANUAL');
+          }
           document.getElementById('round').innerText = data.round + "/" + data.totalRounds;
           document.getElementById('piste-display').innerText = data.piste;
           var pisteInput = document.getElementById('piste-input');
