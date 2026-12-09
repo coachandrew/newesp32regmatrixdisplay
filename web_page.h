@@ -129,6 +129,13 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
     </div>
 
     <div class="config-section">
+      <label for="fsm-password">FSM Wi-Fi password: </label>
+      <input type="password" id="fsm-password" maxlength="63" autocomplete="new-password">
+      <button class="btn btn-save" onclick="saveFsmPassword()">Save</button>
+      <div id="fsm-network-status" style="margin-top:6px;color:#8b949e;font-size:12px;"></div>
+    </div>
+
+    <div class="config-section">
       <span>Device role: </span>
       <select id="device-role">
         <option value="STANDALONE">Standalone</option>
@@ -203,6 +210,21 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       };
     }
     function sendBuzz() { if (ws && ws.readyState === WebSocket.OPEN) ws.send("BUZZ"); }
+    function saveFsmPassword() {
+      var field = document.getElementById('fsm-password');
+      var status = document.getElementById('fsm-network-status');
+      var body = new URLSearchParams();
+      body.set('password', field.value);
+      fetch('/fsm_network', { method: 'POST', body: body })
+        .then(function(response) {
+          return response.text().then(function(message) {
+            if (!response.ok) throw new Error(message);
+            field.value = '';
+            status.innerText = message;
+          });
+        })
+        .catch(function(error) { status.innerText = error.message || 'Could not save password'; });
+    }
     window.pisteSaveInProgress = false;
     function savePiste() {
       var pisteVal = document.getElementById('piste-input').value;

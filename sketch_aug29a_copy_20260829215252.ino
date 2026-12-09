@@ -444,6 +444,25 @@ void applyBoutDisplayInfo(uint8_t boutNumber, const String &stageName, const Str
     dataChanged = true;
 }
 
+void connectToFsm() {
+    Preferences networkPreferences;
+    networkPreferences.begin("fencing", true);
+    String password = networkPreferences.getString("fsm_password", "01041967");
+    networkPreferences.end();
+
+    char ssid[16];
+    snprintf(ssid, sizeof(ssid), "Piste_%03d", target_piste_ID);
+    WiFi.disconnect(false, false);
+    if (!WiFi.config(IPAddress(192, 168, 4, 254), IPAddress(192, 168, 4, 1),
+                     IPAddress(255, 255, 255, 0))) {
+        Serial.println("[WIFI] Failed to configure FSM station address");
+        return;
+    }
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid, password.c_str());
+    Serial.printf("[WIFI] Connecting to FSM %s\n", ssid);
+}
+
 bool setTargetPiste(int requestedPiste) {
     if (requestedPiste < 1 || requestedPiste > 200) {
         Serial.printf("[PISTE] Invalid piste ID %d; valid range is 1-200\n",
@@ -456,6 +475,7 @@ bool setTargetPiste(int requestedPiste) {
     preferences.putInt("piste_id", target_piste_ID);
     preferences.end();
     startPisteAccessPoint();
+    connectToFsm();
     Serial.printf("[PISTE] Piste ID changed to %d and saved\n", target_piste_ID);
     dataChanged = true;
     return true;
@@ -467,8 +487,9 @@ void startPisteAccessPoint() {
     ssid += String(target_piste_ID);
 
     WiFi.softAPdisconnect(true);
+    WiFi.softAPConfig(IPAddress(192, 168, 5, 1), IPAddress(192, 168, 5, 1),
+                      IPAddress(255, 255, 255, 0));
     WiFi.softAP(ssid.c_str(), nullptr, 11);
-    esp_wifi_set_channel(11, WIFI_SECOND_CHAN_NONE);
     Serial.printf("[WIFI] SSID=%s channel=11\n", ssid.c_str());
 }
 
@@ -931,6 +952,7 @@ void setup() {
 
     WiFi.mode(WIFI_AP_STA);
     startPisteAccessPoint();
+    connectToFsm();
 
     ws.onEvent(onWsEvent);
     server.addHandler(&ws);
@@ -1112,6 +1134,32 @@ void setup() {
                       ",\"masterId\":" + String(deviceConfig.masterId) +
                       ",\"pisteId\":" + String(target_piste_ID) + "}";
         request->send(200, "application/json", json);
+    });
+
+    server.on("/fsm_network", HTTP_POST, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("password", true)) {
+            request->send(400, "text/plain", "Password is required");
+            return;
+        }
+        String password = request->getParam("password", true)->value();
+        if (password.length() != 0 && (password.length() < 8 || password.length() > 63)) {
+            request->send(400, "text/plain", "Password must be empty or 8-63 characters");
+            return;
+        }
+        Preferences networkPreferences;
+        if (!networkPreferences.begin("fencing", false)) {
+            request->send(500, "text/plain", "Could not save password");
+            return;
+        }
+        size_t saved = networkPreferences.putString("fsm_password", password);
+        bool verified = networkPreferences.isKey("fsm_password") &&
+                        networkPreferences.getString("fsm_password", "") == password;
+        networkPreferences.end();
+        if (saved != password.length() || !verified) {
+            request->send(500, "text/plain", "Could not save password");
+            return;
+        }
+        request->send(200, "text/plain", "Saved. Restart the matrix to reconnect.");
     });
 
     server.on("/set_device_config", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -1598,5 +1646,6 @@ void loop() {
             rightName = remoteLink ? ((remoteNamesPresent & 2) && remoteRightName[0] ? remoteRightName : "WAITING") : "NO LINK";
         }
         drawLowerBoutInfoScrolling(state.boutNumber, state.stageLabel, leftName, rightName);
+        dma_display->drawFastHLine(0, PANEL_RES_Y - 1, PANEL_RES_X, ColorBlack);
     }
 }
