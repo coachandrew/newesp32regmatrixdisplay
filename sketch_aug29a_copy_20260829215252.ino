@@ -27,11 +27,11 @@
 #include <math.h>
 #include <new>
 
-#define PANEL_CHAIN 1
-#define PANEL_VIRTUAL_ROWS 1
-#define PANEL_VIRTUAL_COLS 1
-#define PANEL_RES_X 128
-#define PANEL_RES_Y 64
+#define PANEL_VIRTUAL_ROWS 2
+#define PANEL_VIRTUAL_COLS 2
+#define PANEL_CHAIN (PANEL_VIRTUAL_ROWS * PANEL_VIRTUAL_COLS)
+#define PANEL_RES_X 64
+#define PANEL_RES_Y 32
 
 // ====================== AUDIO PINS ======================
 #define SDA_PIN 47
@@ -901,8 +901,8 @@ void setup() {
     dma_hardware->setBrightness8(255);
     dma_display = new VirtualMatrixPanel(
             *dma_hardware, PANEL_VIRTUAL_ROWS, PANEL_VIRTUAL_COLS,
-            PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
-        dma_display->setRotation(2);
+            PANEL_RES_X, PANEL_RES_Y, CHAIN_BOTTOM_RIGHT_UP);
+    dma_display->setRotation(2);
     sdCardReady = initializeSdCard();
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
