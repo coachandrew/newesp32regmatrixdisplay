@@ -1513,29 +1513,36 @@ void loop() {
         dma_display->setTextColor(ColorWhite);
 
         if (studentCounterMode) {
-            dma_display->setCursor(56, 6);
+            dma_display->setCursor(56, 3);
             dma_display->print("HITS");
         } else if (autoEpeeScoreMode) {
-            dma_display->setCursor(40, 6);
+            dma_display->setCursor(40, 3);
             dma_display->print("AUTO EPEE");
         } else if (state.weapon == WEAPON_MASK_FOIL) {
-            dma_display->setCursor(53, 6);
+            dma_display->setCursor(53, 3);
             dma_display->print("FOIL");
         } else if (state.weapon == WEAPON_MASK_SABRE) {
-            dma_display->setCursor(51, 6);
+            dma_display->setCursor(51, 3);
             dma_display->print("SABR");
         } else if (state.weapon == WEAPON_MASK_EPEE) {
-            dma_display->setCursor(53, 6);
+            dma_display->setCursor(53, 3);
             dma_display->print("EPEE");
         }
 
+        dma_display->setFont(&FreeSans9pt7b);
+        dma_display->setTextSize(1);
         dma_display->setTextColor(ColorOrange);
-        dma_display->setCursor(54, 26); dma_display->printf("%d", state.min);
+        const int minCursorX = (state.min >= 10) ? 36 : 46;
+        dma_display->setCursor(minCursorX, 33);
+        dma_display->printf("%d", state.min);
         if (blinkState) {
-            dma_display->drawPixel(60, 28, ColorOrange);
-            dma_display->drawPixel(60, 31, ColorOrange);
+            dma_display->fillRect(58, 24, 2, 2, ColorOrange);
+            dma_display->fillRect(58, 29, 2, 2, ColorOrange);
         }
-        dma_display->setCursor(64, 26); dma_display->printf("%02d", state.sec);
+        dma_display->setCursor(61, 33);
+        dma_display->printf("%02d", state.sec);
+        dma_display->setFont(nullptr);
+        dma_display->setTextSize(1);
 
         String pisteLabel = "P" + String(target_piste_ID);
         int16_t pisteX1, pisteY1;
@@ -1543,11 +1550,11 @@ void loop() {
         dma_display->setTextColor(ColorWhite);
         dma_display->getTextBounds(pisteLabel, 0, 0, &pisteX1, &pisteY1,
                        &pisteWidth, &pisteHeight);
-        dma_display->setCursor((128 - pisteWidth) / 2 - pisteX1 + 2, 35);
+        dma_display->setCursor((128 - pisteWidth) / 2 - pisteX1 + 2, 37);
         dma_display->print(pisteLabel);
 
         dma_display->setTextColor(ColorCyan);
-        dma_display->setCursor(56, 16);
+        dma_display->setCursor(56, 12);
         if (state.round == 255) {
             dma_display->print("OT");
         } else {
