@@ -129,6 +129,20 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
     </div>
 
     <div class="config-section">
+      <label for="brightness-slider">Brightness: <b id="brightness-pct">100%</b></label>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+        <input type="range" id="brightness-slider" min="20" max="255" value="255" style="flex:1;"
+          oninput="previewBrightness(this.value)" onchange="applyBrightness(this.value, true)">
+      </div>
+      <div style="display:flex;gap:6px;justify-content:center;margin-top:8px;">
+        <button class="btn btn-save" onclick="applyBrightness(64, true)">25%</button>
+        <button class="btn btn-save" onclick="applyBrightness(128, true)">50%</button>
+        <button class="btn btn-save" onclick="applyBrightness(191, true)">75%</button>
+        <button class="btn btn-save" onclick="applyBrightness(255, true)">100%</button>
+      </div>
+    </div>
+
+    <div class="config-section">
       <label for="fsm-password">FSM Wi-Fi password: </label>
       <input type="password" id="fsm-password" maxlength="63" autocomplete="new-password">
       <button class="btn btn-save" onclick="saveFsmPassword()">Save</button>
@@ -290,9 +304,31 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
           document.getElementById('device-config-status').innerText = "Could not save device configuration";
         });
     }
+    function previewBrightness(val) {
+      var v = Math.max(20, Math.min(255, Number(val) || 255));
+      document.getElementById('brightness-pct').innerText = Math.round(v * 100 / 255) + '%';
+      fetch('/set_brightness?value=' + v + '&save=0').catch(function() {});
+    }
+    function applyBrightness(val, save) {
+      var v = Math.max(20, Math.min(255, Number(val) || 255));
+      document.getElementById('brightness-slider').value = v;
+      document.getElementById('brightness-pct').innerText = Math.round(v * 100 / 255) + '%';
+      fetch('/set_brightness?value=' + v + '&save=' + (save ? '1' : '0')).catch(function() {});
+    }
+    function loadBrightness() {
+      fetch('/brightness')
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          if (d && typeof d.brightness === 'number') {
+            document.getElementById('brightness-slider').value = d.brightness;
+            document.getElementById('brightness-pct').innerText = d.percent + '%';
+          }
+        })
+        .catch(function() {});
+    }
     document.addEventListener('click', requestFullscreen, { once: true });
     document.addEventListener('touchstart', requestFullscreen, { once: true });
-    window.onload = function() { connect(); loadDeviceConfig(); };
+    window.onload = function() { connect(); loadDeviceConfig(); loadBrightness(); };
   </script>
 </body>
 </html>

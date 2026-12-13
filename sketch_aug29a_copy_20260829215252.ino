@@ -77,6 +77,7 @@ static volatile bool shouldBuzzerBeOn = false;
 static volatile bool otaInProgress = false;
 static volatile bool otaRebootPending = false;
 static unsigned long otaRebootAt = 0;
+static uint8_t matrixBrightness = 255;
 static volatile uint32_t playToneFreq = 1000;
 
 enum MessageType_t { EVENT, HEARTBEAT, PAIRING_REQUEST };
@@ -937,9 +938,14 @@ void setup() {
 
     preferences.begin("fencing", false);
     target_piste_ID = preferences.getInt("piste_id", 1);
+    int savedBrightness = preferences.getInt("brightness", 255);
     loadDeviceConfig(preferences, deviceConfig);
     loadPoolConfig(preferences, poolConfig);
     preferences.end();
+    if (savedBrightness < 20) savedBrightness = 20;
+    if (savedBrightness > 255) savedBrightness = 255;
+    matrixBrightness = static_cast<uint8_t>(savedBrightness);
+    dma_hardware->setBrightness8(matrixBrightness);
     if (target_piste_ID < 1 || target_piste_ID > 200) {
         target_piste_ID = 1;
     }
@@ -1129,6 +1135,46 @@ void setup() {
             }
         }
         request->send(400, "text/plain", "Invalid piste ID; use 1-200");
+    });
+
+    server.on("/brightness", HTTP_GET, [](AsyncWebServerRequest *request){
+        int pct = (matrixBrightness * 100 + 127) / 255;
+        AsyncWebServerResponse *resp = request->beginResponse(
+            200, "application/json",
+            String("{\"brightness\":") + matrixBrightness +
+                ",\"percent\":" + pct + "}");
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
+    });
+
+    server.on("/set_brightness", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("value")) {
+            AsyncWebServerResponse *resp = request->beginResponse(400, "text/plain", "Missing value");
+            resp->addHeader("Access-Control-Allow-Origin", "*");
+            request->send(resp);
+            return;
+        }
+        int val = request->getParam("value")->value().toInt();
+        if (val < 20) val = 20;
+        if (val > 255) val = 255;
+        matrixBrightness = static_cast<uint8_t>(val);
+        if (dma_hardware != nullptr) {
+            dma_hardware->setBrightness8(matrixBrightness);
+        }
+        bool shouldSave = !request->hasParam("save") ||
+                          request->getParam("save")->value() != "0";
+        if (shouldSave) {
+            preferences.begin("fencing", false);
+            preferences.putInt("brightness", matrixBrightness);
+            preferences.end();
+        }
+        int pct = (matrixBrightness * 100 + 127) / 255;
+        AsyncWebServerResponse *resp = request->beginResponse(
+            200, "application/json",
+            String("{\"brightness\":") + matrixBrightness +
+                ",\"percent\":" + pct + "}");
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
     });
 
     server.on("/device_config", HTTP_GET, [](AsyncWebServerRequest *request){

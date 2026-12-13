@@ -7,8 +7,8 @@
     .\ota_upload.ps1 -BinPath .\build\matrix.bin
 
 .EXAMPLE
-    # Download a .bin from a URL when online, cache it locally, then upload to matrix AP (192.168.4.1):
-    .\ota_upload.ps1 -Url "https://github.com/coachandrew/newesp32regmatrixdisplay/releases/latest/download/matrix.bin" -DeviceIp 192.168.4.1
+    # Download a .bin from a URL when online, cache it locally, then upload to matrix AP (192.168.5.1):
+    .\ota_upload.ps1 -Url "https://github.com/coachandrew/newesp32regmatrixdisplay/releases/latest/download/matrix.bin" -DeviceIp 192.168.5.1
 #>
 param(
     [string]$DeviceIp = "192.168.4.254",
