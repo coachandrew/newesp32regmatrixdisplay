@@ -19,3 +19,6 @@ android_webview_app/local.properties
 # Local recovery and archive copies
 *.bak
 *_backup.zip
+
+# Local OTA firmware cache
+tools/firmware_cache/

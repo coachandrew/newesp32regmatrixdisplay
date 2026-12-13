@@ -15,6 +15,7 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <Update.h>
 #include <Preferences.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
@@ -73,6 +74,9 @@ static i2s_chan_handle_t tx_chan = NULL;
 static TaskHandle_t audioTaskHandle = NULL;
 HardwareSerial WiredSerial(1);
 static volatile bool shouldBuzzerBeOn = false;
+static volatile bool otaInProgress = false;
+static volatile bool otaRebootPending = false;
+static unsigned long otaRebootAt = 0;
 static volatile uint32_t playToneFreq = 1000;
 
 enum MessageType_t { EVENT, HEARTBEAT, PAIRING_REQUEST };
@@ -1312,6 +1316,83 @@ void setup() {
         request->send(200, "text/plain", "Pool configuration saved");
     });
 
+    server.on("/update", HTTP_GET, [](AsyncWebServerRequest *request) {
+        String html =
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Matrix OTA Update</title>"
+            "<style>body{font-family:sans-serif;max-width:460px;margin:40px auto;padding:16px;background:#111;color:#eee}"
+            "h2{margin-top:0}input,button{width:100%;padding:10px;margin:8px 0;box-sizing:border-box}"
+            "button{background:#1e88e5;color:#fff;border:0;border-radius:4px;font-size:16px;cursor:pointer}"
+            "#bar{width:0%;height:12px;background:#4caf50;border-radius:4px;transition:width .1s}"
+            ".wrap{background:#333;border-radius:4px;overflow:hidden;margin:10px 0}"
+            ".meta{color:#aaa;font-size:13px;margin-bottom:16px}</style></head><body>"
+            "<h2>S3 Matrix Firmware Update</h2>"
+            "<div class='meta'>Build: " __DATE__ " " __TIME__ " | Free OTA slot: " +
+            String(ESP.getFreeSketchSpace() / 1024) + " KB</div>"
+            "<form id='f'><input type='file' id='fw' name='firmware' accept='.bin' required>"
+            "<button type='submit'>Upload &amp; Flash</button></form>"
+            "<div class='wrap'><div id='bar'></div></div><div id='st'></div>"
+            "<script>f.onsubmit=function(e){e.preventDefault();var file=fw.files[0];if(!file)return;"
+            "var fd=new FormData();fd.append('firmware',file);var x=new XMLHttpRequest();"
+            "x.open('POST','/update',true);"
+            "x.upload.onprogress=function(ev){if(ev.lengthComputable){var p=Math.round(ev.loaded*100/ev.total);"
+            "bar.style.width=p+'%';st.textContent='Uploading: '+p+'%';}};"
+            "x.onload=function(){st.textContent=x.responseText||'Done';};"
+            "x.onerror=function(){st.textContent='Upload failed';};"
+            "st.textContent='Starting upload...';x.send(fd);};</script></body></html>";
+        request->send(200, "text/html", html);
+    });
+
+    server.on(
+        "/update", HTTP_POST,
+        [](AsyncWebServerRequest *request) {
+            bool ok = !Update.hasError();
+            AsyncWebServerResponse *response = request->beginResponse(
+                ok ? 200 : 500, "text/plain",
+                ok ? "OTA OK - Rebooting..." : Update.errorString());
+            response->addHeader("Connection", "close");
+            request->send(response);
+            if (ok) {
+                otaRebootAt = millis() + 500;
+                otaRebootPending = true;
+            } else {
+                otaInProgress = false;
+            }
+        },
+        [](AsyncWebServerRequest *request, String filename, size_t index,
+           uint8_t *data, size_t len, bool final) {
+            if (index == 0) {
+                otaInProgress = true;
+                Serial.printf("[OTA] Start: %s\n", filename.c_str());
+                if (dma_display != nullptr) {
+                    dma_display->fillScreen(ColorBlack);
+                    dma_display->flipDMABuffer();
+                    dma_display->fillScreen(ColorBlack);
+                    dma_display->setFont(nullptr);
+                    dma_display->setTextSize(1);
+                    dma_display->setTextColor(ColorCyan);
+                    dma_display->setCursor(18, 28);
+                    dma_display->print("OTA UPDATING...");
+                    dma_display->flipDMABuffer();
+                }
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+                    Update.printError(Serial);
+                }
+            }
+            if (len > 0 && !Update.hasError()) {
+                if (Update.write(data, len) != len) {
+                    Update.printError(Serial);
+                }
+            }
+            if (final) {
+                if (Update.end(true)) {
+                    Serial.printf("[OTA] Success: %u bytes\n", index + len);
+                } else {
+                    Update.printError(Serial);
+                }
+            }
+        });
 
     server.begin();
 
@@ -1391,6 +1472,17 @@ void runCentralAudioEngine() {
 
 void loop() {
     unsigned long currentMillis = millis();
+
+    if (otaRebootPending && currentMillis >= otaRebootAt) {
+        Serial.println("[OTA] Rebooting...");
+        delay(50);
+        ESP.restart();
+    }
+
+    if (otaInProgress) {
+        delay(10);
+        return;
+    }
 
     processWiredFrames();
 

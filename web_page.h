@@ -326,7 +326,7 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
     .container { width: 100%; min-height: 100vh; max-width: none; display: flex; flex-direction: column; gap: 12px; padding: 0; overflow-y: auto; }
     .card { background: var(--card-bg); border: none; border-radius: 0; padding: 16px; box-shadow: none; }
     h2 { margin-top: 0; color: var(--accent); }
-    .nav-header { display: flex; justify-content: space-between; align-items: center; }
+    .nav-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
     .nav-link { color: var(--accent); text-decoration: none; font-weight: bold; }
     .status-badge { display: inline-block; padding: 4px 8px; border-radius: 12px; font-size: 12px; font-weight: bold; background: #238636; color: white; }
     .disconnected { background: #da3633 !important; }
@@ -406,8 +406,14 @@ const char PAGE_POOL_MATRIX[] PROGMEM = R"html(
 <div class="container">
   <div class="nav-header">
     <a href="/" class="nav-link">&larr; Back to Live Dashboard</a>
+    <a id="fsm-remote-link" href="http://192.168.4.1/remote" class="nav-link" hidden>&larr; FSM Remote</a>
     <span id="ws-status" class="status-badge disconnected">WS OFF</span>
   </div>
+  <script>
+    if (window.location.hostname === '192.168.4.254') {
+      document.getElementById('fsm-remote-link').hidden = false;
+    }
+  </script>
 
   <div class="card">
     <h2>Pool Setup & Configuration</h2>
