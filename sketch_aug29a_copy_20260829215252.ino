@@ -27,7 +27,6 @@
 #include "freertos/task.h"
 #include <math.h>
 #include <new>
-#include "esp_heap_caps.h"
 
 #define PANEL_CHAIN 1
 #define PANEL_VIRTUAL_ROWS 1
@@ -45,7 +44,7 @@
 #define I2S_WS   38
 #define I2S_DOUT 21
 
-#define AUDIO_SAMPLE_RATE 48000
+#define AUDIO_SAMPLE_RATE 16000
 #define ES8311_I2C_ADDR   0x18
 // ========================================================
 
@@ -79,32 +78,18 @@ static volatile bool otaInProgress = false;
 static volatile bool otaRebootPending = false;
 static unsigned long otaRebootAt = 0;
 static uint8_t matrixBrightness = 255;
-
-struct VoiceClip {
-    const char *name;
-    const char *path;
-    int16_t *samples;
-    size_t sampleCount; // total mono 16-bit samples at 16kHz
-    uint32_t sampleRate;
-    uint16_t channels;
-};
-
-static VoiceClip voiceClips[] = {
-    {"engarde", "/voice/engarde.wav", nullptr, 0, 16000, 1},
-    {"prets",   "/voice/prets.wav",   nullptr, 0, 16000, 1},
-    {"allez",   "/voice/allez.wav",   nullptr, 0, 16000, 1},
-    {"halte",   "/voice/halte.wav",   nullptr, 0, 16000, 1}
-};
-static constexpr size_t VOICE_CLIP_COUNT = sizeof(voiceClips) / sizeof(voiceClips[0]);
-static volatile int activeVoiceIdx = -1;
-static volatile size_t activeVoicePos = 0;
-static volatile bool voiceSeqActive = false;
-static uint8_t voiceSeqStep = 0;
-static unsigned long voiceSeqNextMs = 0;
-static File voiceUploadFile;
-static String voiceUploadTargetPath;
-static bool voiceUploadOk = false;
+static uint8_t matrixVolumePct = 100;
+static volatile bool volumeApplyPending = false;
 static volatile uint32_t playToneFreq = 1000;
+
+static void applyEs8311VolumePct(uint8_t pct) {
+    if (pct > 100) pct = 100;
+    uint8_t reg32 = (pct == 0) ? 0 : static_cast<uint8_t>(((pct * 256) / 100) - 1);
+    Wire.beginTransmission(ES8311_I2C_ADDR);
+    Wire.write(0x32);
+    Wire.write(reg32);
+    Wire.endTransmission();
+}
 
 enum MessageType_t { EVENT, HEARTBEAT, PAIRING_REQUEST };
 typedef struct struct_message {
@@ -339,239 +324,48 @@ void writeReg(uint8_t reg, uint8_t val) {
 }
 
 void initES8311() {
-    writeReg(0x00, 0x1F);
-    delay(20);
-    writeReg(0x00, 0x00);
-    writeReg(0x00, 0x80);
-    writeReg(0x01, 0x3F);
-    // 48 kHz @ MCLK=12.288 MHz (256 * 48000) matching es8311.cpp coeff_div
-    writeReg(0x02, 0x00);
-    writeReg(0x03, 0x10);
-    writeReg(0x04, 0x10);
-    writeReg(0x05, 0x00);
-    writeReg(0x06, 0x03);
-    writeReg(0x07, 0x00);
-    writeReg(0x08, 0xFF);
-    writeReg(0x09, 0x0C);
-    writeReg(0x0A, 0x0C);
+    writeReg(0x44, 0x08); writeReg(0x44, 0x08);
+    writeReg(0x01, 0x30); writeReg(0x02, 0x00);
+    writeReg(0x03, 0x10); writeReg(0x16, 0x24);
+    writeReg(0x04, 0x10); writeReg(0x05, 0x00);
     writeReg(0x0B, 0x00); writeReg(0x0C, 0x00);
-    writeReg(0x0D, 0x01); writeReg(0x0E, 0x02);
     writeReg(0x10, 0x1F); writeReg(0x11, 0x7F);
-    writeReg(0x12, 0x00); writeReg(0x13, 0x10);
-    writeReg(0x14, 0x1A); writeReg(0x15, 0x40);
-    writeReg(0x16, 0x24); writeReg(0x17, 0xBF);
-    writeReg(0x1B, 0x0A); writeReg(0x1C, 0x6A);
-    writeReg(0x32, 0xBF); // 0 dB DAC volume (0xFF was +32 dB clipping)
-    writeReg(0x37, 0x08);
-    writeReg(0x44, 58);
-}
-
-static void freeVoiceClip(VoiceClip &clip) {
-    if (clip.samples != nullptr) {
-        heap_caps_free(clip.samples);
-        clip.samples = nullptr;
-    }
-    clip.sampleCount = 0;
-}
-
-static bool loadVoiceClipFromSd(VoiceClip &clip) {
-    freeVoiceClip(clip);
-    if (!sdCardReady || !SD_MMC.exists(clip.path)) return false;
-
-    File f = SD_MMC.open(clip.path, FILE_READ);
-    if (!f) return false;
-    size_t fileSize = f.size();
-    if (fileSize < 44) { f.close(); return false; }
-
-    uint8_t hdr[12];
-    if (f.read(hdr, 12) != 12 || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
-        f.close();
-        return false;
-    }
-
-    uint16_t audioFmt = 0, channels = 1, bitsPerSample = 16;
-    uint32_t sampleRate = 16000, dataOffset = 0, dataSize = 0;
-
-    while (f.available()) {
-        uint8_t ch[8];
-        if (f.read(ch, 8) != 8) break;
-        uint32_t csz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) | ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
-        if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16) {
-            uint8_t fmt[16];
-            if (f.read(fmt, 16) != 16) break;
-            audioFmt = (uint16_t)fmt[0] | ((uint16_t)fmt[1] << 8);
-            channels = (uint16_t)fmt[2] | ((uint16_t)fmt[3] << 8);
-            sampleRate = (uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) | ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24);
-            bitsPerSample = (uint16_t)fmt[14] | ((uint16_t)fmt[15] << 8);
-            if (csz > 16) f.seek(f.position() + (csz - 16));
-        } else if (memcmp(ch, "data", 4) == 0) {
-            dataOffset = f.position();
-            dataSize = csz;
-            break;
-        } else {
-            f.seek(f.position() + csz + (csz & 1));
-        }
-    }
-
-    if (audioFmt != 1 || bitsPerSample != 16 || (channels != 1 && channels != 2) ||
-        sampleRate < 8000 || sampleRate > 48000 || dataSize < 2 || dataSize > 2 * 1024 * 1024) {
-        f.close();
-        Serial.printf("[VOICE] Unsupported WAV %s (fmt=%u ch=%u bits=%u sr=%lu)\n",
-                      clip.path, audioFmt, channels, bitsPerSample, (unsigned long)sampleRate);
-        return false;
-    }
-
-    size_t frameCount = dataSize / (channels * 2);
-    int16_t *buf = static_cast<int16_t *>(heap_caps_malloc(frameCount * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (buf == nullptr) {
-        buf = static_cast<int16_t *>(malloc(frameCount * sizeof(int16_t)));
-    }
-    if (buf == nullptr) {
-        f.close();
-        Serial.printf("[VOICE] OOM loading %s (%u bytes)\n", clip.path, (unsigned)dataSize);
-        return false;
-    }
-
-    f.seek(dataOffset);
-    if (channels == 1) {
-        f.read(reinterpret_cast<uint8_t *>(buf), frameCount * 2);
-    } else {
-        int16_t pair[256];
-        size_t outIdx = 0;
-        while (outIdx < frameCount) {
-            size_t chunk = frameCount - outIdx;
-            if (chunk > 128) chunk = 128;
-            f.read(reinterpret_cast<uint8_t *>(pair), chunk * 4);
-            for (size_t i = 0; i < chunk; ++i) {
-                buf[outIdx++] = (int16_t)(((int32_t)pair[i * 2] + (int32_t)pair[i * 2 + 1]) / 2);
-            }
-        }
-    }
-    f.close();
-
-    clip.samples = buf;
-    clip.sampleCount = frameCount;
-    clip.sampleRate = sampleRate;
-    clip.channels = 1;
-    Serial.printf("[VOICE] Loaded %s (%u samples @ %lu Hz)\n",
-                  clip.path, (unsigned)frameCount, (unsigned long)sampleRate);
-    return true;
-}
-
-static void loadAllVoiceClips() {
-    if (!sdCardReady) return;
-    if (!SD_MMC.exists("/voice")) {
-        SD_MMC.mkdir("/voice");
-    }
-    for (size_t i = 0; i < VOICE_CLIP_COUNT; ++i) {
-        loadVoiceClipFromSd(voiceClips[i]);
-    }
-}
-
-static int findVoiceClipIndex(const String &name) {
-    for (size_t i = 0; i < VOICE_CLIP_COUNT; ++i) {
-        if (name.equalsIgnoreCase(voiceClips[i].name)) return (int)i;
-    }
-    return -1;
-}
-
-static bool playVoiceClipByName(const String &name) {
-    int idx = findVoiceClipIndex(name);
-    if (idx < 0 || voiceClips[idx].samples == nullptr || voiceClips[idx].sampleCount == 0) {
-        return false;
-    }
-    activeVoicePos = 0;
-    activeVoiceIdx = idx;
-    return true;
+    writeReg(0x00, 0x80); writeReg(0x01, 0x3F);
+    writeReg(0x13, 0x10); writeReg(0x1B, 0x0A);
+    writeReg(0x1C, 0x6A); writeReg(0x44, 58);
+    writeReg(0x17, 0xBF); writeReg(0x0E, 0x02);
+    writeReg(0x12, 0x00); writeReg(0x14, 0x1A);
+    writeReg(0x0D, 0x01); writeReg(0x15, 0x40);
+    writeReg(0x37, 0x08); writeReg(0x32, 0xFF);
 }
 
 void audio_render_task(void *pvParameters) {
-    static int16_t audio_buf[128 * 2];
+    static int16_t audio_buf[64 * 2];
     float phase = 0.0f;
-    double voiceFracPos = 0.0;
-    int lastVoiceIdx = -1;
-    bool ampEnabled = false;
 
-    uint32_t voiceStartMs = 0;
     while (true) {
-        if (shouldBuzzerBeOn) {
-            activeVoiceIdx = -1;
-            lastVoiceIdx = -1;
-            if (!ampEnabled) {
-                digitalWrite(AMP_EN, HIGH);
-                ampEnabled = true;
-            }
-            uint32_t freq = playToneFreq;
-            for (size_t i = 0; i < 128; i++) {
-                float saw_value = (phase / PI) - 1.0f;
-                int16_t s = (int16_t)(saw_value * 12000);
-                audio_buf[i * 2]     = s;
-                audio_buf[i * 2 + 1] = s;
-                phase += 2.0f * PI * (float)freq / (float)AUDIO_SAMPLE_RATE;
-                if (phase >= 2.0f * PI) phase -= 2.0f * PI;
-            }
-            size_t written;
-            i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &written, portMAX_DELAY);
+        if (!shouldBuzzerBeOn) {
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
 
-        int vIdx = activeVoiceIdx;
-        if (vIdx >= 0 && vIdx < (int)VOICE_CLIP_COUNT && voiceClips[vIdx].samples != nullptr) {
-            if (vIdx != lastVoiceIdx || activeVoicePos == 0) {
-                voiceFracPos = 0.0;
-                lastVoiceIdx = vIdx;
-                activeVoicePos = 1;
-                voiceStartMs = millis();
-                if (!ampEnabled) {
-                    digitalWrite(AMP_EN, HIGH);
-                    ampEnabled = true;
-                    // Speaker amp needs ~220ms to wake from shutdown before first syllable
-                    memset(audio_buf, 0, sizeof(audio_buf));
-                    size_t w0;
-                    for (int k = 0; k < 85; k++) {
-                        i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &w0, portMAX_DELAY);
-                    }
-                }
+        uint32_t freq = playToneFreq;
+
+        for (size_t i = 0; i < 64; i++) {
+            float saw_value = (phase / PI) - 1.0f;
+            int16_t s = (int16_t)(saw_value * 12000);
+
+            audio_buf[i * 2]     = s;
+            audio_buf[i * 2 + 1] = s;
+
+            phase += 2.0f * PI * (float)freq / (float)AUDIO_SAMPLE_RATE;
+            if (phase >= 2.0f * PI) {
+                phase -= 2.0f * PI;
             }
-            const VoiceClip &clip = voiceClips[vIdx];
-            double step = (double)clip.sampleRate / (double)AUDIO_SAMPLE_RATE;
-            bool finished = false;
-            for (size_t i = 0; i < 128; i++) {
-                size_t idx = (size_t)voiceFracPos;
-                int16_t s = 0;
-                if (idx < clip.sampleCount) {
-                    double frac = voiceFracPos - (double)idx;
-                    int32_t s0 = clip.samples[idx];
-                    int32_t s1 = (idx + 1 < clip.sampleCount) ? clip.samples[idx + 1] : s0;
-                    s = (int16_t)(s0 + (int32_t)((s1 - s0) * frac));
-                    voiceFracPos += step;
-                } else {
-                    finished = true;
-                }
-                audio_buf[i * 2]     = s;
-                audio_buf[i * 2 + 1] = s;
-            }
-            size_t written;
-            i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &written, portMAX_DELAY);
-            if (finished) {
-                memset(audio_buf, 0, sizeof(audio_buf));
-                size_t w1;
-                for (int k = 0; k < 10; k++) {
-                    i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &w1, portMAX_DELAY);
-                }
-                Serial.printf("[VOICE] Finished %s in %lu ms\n",
-                              clip.name, (unsigned long)(millis() - voiceStartMs));
-                activeVoiceIdx = -1;
-                lastVoiceIdx = -1;
-            }
-            continue;
         }
 
-        if (ampEnabled) {
-            digitalWrite(AMP_EN, LOW);
-            ampEnabled = false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        size_t written;
+        i2s_channel_write(tx_chan, audio_buf, sizeof(audio_buf), &written, portMAX_DELAY);
     }
 }
 
@@ -580,8 +374,10 @@ void setHardwareBuzzerState(uint32_t freq, bool on) {
     if (on) {
         playToneFreq = freq;
         shouldBuzzerBeOn = true;
+        digitalWrite(AMP_EN, HIGH);
     } else {
         shouldBuzzerBeOn = false;
+        digitalWrite(AMP_EN, LOW);
     }
 }
 
@@ -600,8 +396,8 @@ void setupAudio() {
     initES8311();
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
-    chan_cfg.dma_frame_num = 256;
+    chan_cfg.dma_desc_num = 2;
+    chan_cfg.dma_frame_num = 128;
     i2s_new_channel(&chan_cfg, &tx_chan, NULL);
 
     i2s_std_config_t std_cfg = {
@@ -1145,7 +941,6 @@ void setup() {
             PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
         dma_display->setRotation(2);
     sdCardReady = initializeSdCard();
-    loadAllVoiceClips();
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
     ColorGreen  = dma_display->color565(0, 255, 0); ColorWhite  = dma_display->color565(255, 255, 255);
@@ -1155,6 +950,7 @@ void setup() {
     preferences.begin("fencing", false);
     target_piste_ID = preferences.getInt("piste_id", 1);
     int savedBrightness = preferences.getInt("brightness", 255);
+    int savedVolume = preferences.getInt("volume", 100);
     loadDeviceConfig(preferences, deviceConfig);
     loadPoolConfig(preferences, poolConfig);
     preferences.end();
@@ -1162,6 +958,10 @@ void setup() {
     if (savedBrightness > 255) savedBrightness = 255;
     matrixBrightness = static_cast<uint8_t>(savedBrightness);
     dma_hardware->setBrightness8(matrixBrightness);
+    if (savedVolume < 0) savedVolume = 0;
+    if (savedVolume > 100) savedVolume = 100;
+    matrixVolumePct = static_cast<uint8_t>(savedVolume);
+    applyEs8311VolumePct(matrixVolumePct);
     if (target_piste_ID < 1 || target_piste_ID > 200) {
         target_piste_ID = 1;
     }
@@ -1393,6 +1193,40 @@ void setup() {
         request->send(resp);
     });
 
+    server.on("/volume", HTTP_GET, [](AsyncWebServerRequest *request){
+        AsyncWebServerResponse *resp = request->beginResponse(
+            200, "application/json",
+            String("{\"volume\":") + matrixVolumePct + "}");
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
+    });
+
+    server.on("/set_volume", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("value")) {
+            AsyncWebServerResponse *resp = request->beginResponse(400, "text/plain", "Missing value");
+            resp->addHeader("Access-Control-Allow-Origin", "*");
+            request->send(resp);
+            return;
+        }
+        int val = request->getParam("value")->value().toInt();
+        if (val < 0) val = 0;
+        if (val > 100) val = 100;
+        matrixVolumePct = static_cast<uint8_t>(val);
+        volumeApplyPending = true;
+        bool shouldSave = !request->hasParam("save") ||
+                          request->getParam("save")->value() != "0";
+        if (shouldSave) {
+            preferences.begin("fencing", false);
+            preferences.putInt("volume", matrixVolumePct);
+            preferences.end();
+        }
+        AsyncWebServerResponse *resp = request->beginResponse(
+            200, "application/json",
+            String("{\"volume\":") + matrixVolumePct + "}");
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
+    });
+
     server.on("/device_config", HTTP_GET, [](AsyncWebServerRequest *request){
         String json = "{\"role\":\"" + String(deviceRoleName(deviceConfig.role)) +
                       "\",\"nameSource\":\"" + String(deviceConfig.nameSource == NameSource::REMOTE ? "REMOTE" : "LOCAL") +
@@ -1578,86 +1412,6 @@ void setup() {
         request->send(200, "text/plain", "Pool configuration saved");
     });
 
-    server.on("/voice_status", HTTP_GET, [](AsyncWebServerRequest *request){
-        String json = "{\"sdReady\":";
-        json += (sdCardReady ? "true" : "false");
-        json += ",\"psramFree\":" + String(ESP.getFreePsram());
-        json += ",\"clips\":[";
-        for (size_t i = 0; i < VOICE_CLIP_COUNT; ++i) {
-            if (i > 0) json += ",";
-            json += "{\"name\":\"";
-            json += voiceClips[i].name;
-            json += "\",\"loaded\":";
-            json += (voiceClips[i].samples != nullptr ? "true" : "false");
-            json += ",\"samples\":" + String((unsigned long)voiceClips[i].sampleCount);
-            json += ",\"rate\":" + String((unsigned long)voiceClips[i].sampleRate) + "}";
-        }
-        json += "]}";
-        AsyncWebServerResponse *resp = request->beginResponse(200, "application/json", json);
-        resp->addHeader("Access-Control-Allow-Origin", "*");
-        request->send(resp);
-    });
-
-    server.on("/voice_play", HTTP_GET, [](AsyncWebServerRequest *request){
-        String clip = request->hasParam("clip") ? request->getParam("clip")->value() : "";
-        if (clip.equalsIgnoreCase("sequence")) {
-            if (!playVoiceClipByName("engarde")) {
-                request->send(404, "text/plain", "Missing /voice/engarde.wav on SD card");
-                return;
-            }
-            voiceSeqActive = true;
-            voiceSeqStep = 1;
-            voiceSeqNextMs = millis() + 1700;
-            request->send(200, "text/plain", "Playing En garde -> Prets -> Allez sequence");
-            return;
-        }
-        if (playVoiceClipByName(clip)) {
-            voiceSeqActive = false;
-            request->send(200, "text/plain", "Playing " + clip);
-        } else {
-            request->send(404, "text/plain", "Clip not loaded on SD card: " + clip);
-        }
-    });
-
-    server.on(
-        "/voice_upload", HTTP_POST,
-        [](AsyncWebServerRequest *request) {
-            if (voiceUploadOk) {
-                loadAllVoiceClips();
-                request->send(200, "text/plain", "Voice clip saved and loaded");
-            } else {
-                request->send(500, "text/plain", "Voice upload failed");
-            }
-        },
-        [](AsyncWebServerRequest *request, String filename, size_t index,
-           uint8_t *data, size_t len, bool final) {
-            if (index == 0) {
-                voiceUploadOk = false;
-                if (!sdCardReady) return;
-                if (!SD_MMC.exists("/voice")) SD_MMC.mkdir("/voice");
-                String targetName = request->hasParam("name")
-                    ? request->getParam("name")->value()
-                    : filename;
-                int slash = targetName.lastIndexOf('/');
-                if (slash >= 0) targetName = targetName.substring(slash + 1);
-                targetName.toLowerCase();
-                if (!targetName.endsWith(".wav")) targetName += ".wav";
-                if (findVoiceClipIndex(targetName.substring(0, targetName.length() - 4)) < 0) {
-                    return;
-                }
-                voiceUploadTargetPath = "/voice/" + targetName;
-                if (SD_MMC.exists(voiceUploadTargetPath)) SD_MMC.remove(voiceUploadTargetPath);
-                voiceUploadFile = SD_MMC.open(voiceUploadTargetPath, FILE_WRITE);
-            }
-            if (len > 0 && voiceUploadFile) {
-                voiceUploadFile.write(data, len);
-            }
-            if (final && voiceUploadFile) {
-                voiceUploadFile.close();
-                voiceUploadOk = true;
-            }
-        });
-
     server.on("/update", HTTP_GET, [](AsyncWebServerRequest *request) {
         String html =
             "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -1826,16 +1580,9 @@ void loop() {
         return;
     }
 
-    if (voiceSeqActive && currentMillis >= voiceSeqNextMs) {
-        if (voiceSeqStep == 1) {
-            playVoiceClipByName("prets");
-            voiceSeqStep = 2;
-            voiceSeqNextMs = currentMillis + 1100 + (esp_random() % 900); // human 0.8-1.7s pause after "Prets"
-        } else if (voiceSeqStep == 2) {
-            playVoiceClipByName("allez");
-            allezUntilMs = currentMillis + 2000;
-            voiceSeqActive = false;
-        }
+    if (volumeApplyPending) {
+        volumeApplyPending = false;
+        applyEs8311VolumePct(matrixVolumePct);
     }
 
     processWiredFrames();
