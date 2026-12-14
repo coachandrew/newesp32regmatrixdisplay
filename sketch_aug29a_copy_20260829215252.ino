@@ -81,6 +81,7 @@ static uint8_t matrixBrightness = 255;
 static uint8_t matrixVolumePct = 100;
 static volatile bool volumeApplyPending = false;
 static volatile uint32_t playToneFreq = 1000;
+#define MATRIX_FW_VERSION "1.3.0"
 
 static void applyEs8311VolumePct(uint8_t pct) {
     if (pct > 100) pct = 100;
@@ -1228,12 +1229,16 @@ void setup() {
     });
 
     server.on("/device_config", HTTP_GET, [](AsyncWebServerRequest *request){
-        String json = "{\"role\":\"" + String(deviceRoleName(deviceConfig.role)) +
+        String json = "{\"fw\":\"" MATRIX_FW_VERSION
+                      "\",\"build\":\"" __DATE__ " " __TIME__
+                      "\",\"role\":\"" + String(deviceRoleName(deviceConfig.role)) +
                       "\",\"nameSource\":\"" + String(deviceConfig.nameSource == NameSource::REMOTE ? "REMOTE" : "LOCAL") +
                       "\",\"deviceId\":" + String(deviceConfig.deviceId) +
                       ",\"masterId\":" + String(deviceConfig.masterId) +
                       ",\"pisteId\":" + String(target_piste_ID) + "}";
-        request->send(200, "application/json", json);
+        AsyncWebServerResponse *resp = request->beginResponse(200, "application/json", json);
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
     });
 
     server.on("/fsm_network", HTTP_POST, [](AsyncWebServerRequest *request){
@@ -1424,7 +1429,7 @@ void setup() {
             ".wrap{background:#333;border-radius:4px;overflow:hidden;margin:10px 0}"
             ".meta{color:#aaa;font-size:13px;margin-bottom:16px}</style></head><body>"
             "<h2>S3 Matrix Firmware Update</h2>"
-            "<div class='meta'>Build: " __DATE__ " " __TIME__ " | Free OTA slot: " +
+            "<div class='meta'>Version: v" MATRIX_FW_VERSION " | Build: " __DATE__ " " __TIME__ " | Free OTA slot: " +
             String(ESP.getFreeSketchSpace() / 1024) + " KB</div>"
             "<form id='f'><input type='file' id='fw' name='firmware' accept='.bin' required>"
             "<button type='submit'>Upload &amp; Flash</button></form>"
