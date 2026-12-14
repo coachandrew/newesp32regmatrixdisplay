@@ -143,6 +143,28 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
     </div>
 
     <div class="config-section">
+      <div><b>AI Voice AutoRef Test (SD / PSRAM)</b></div>
+      <div id="voice-status" style="margin:6px 0;color:#8b949e;font-size:12px;">Checking SD voice clips...</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:8px;">
+        <button class="btn btn-save" onclick="playVoice('engarde')">En garde</button>
+        <button class="btn btn-save" onclick="playVoice('prets')">Prets</button>
+        <button class="btn btn-save" onclick="playVoice('allez')">Allez</button>
+        <button class="btn btn-save" onclick="playVoice('halte')">Halte</button>
+        <button class="btn btn-save" style="background:#8957e5;" onclick="playVoice('sequence')">Full Rhythm Test</button>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap;">
+        <select id="voice-clip-name">
+          <option value="engarde">engarde.wav</option>
+          <option value="prets">prets.wav</option>
+          <option value="allez">allez.wav</option>
+          <option value="halte">halte.wav</option>
+        </select>
+        <input type="file" id="voice-file" accept=".wav" style="max-width:190px;">
+        <button class="btn btn-save" onclick="uploadVoice()">Upload WAV</button>
+      </div>
+    </div>
+
+    <div class="config-section">
       <label for="fsm-password">FSM Wi-Fi password: </label>
       <input type="password" id="fsm-password" maxlength="63" autocomplete="new-password">
       <button class="btn btn-save" onclick="saveFsmPassword()">Save</button>
@@ -326,9 +348,39 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
         })
         .catch(function() {});
     }
+    function loadVoiceStatus() {
+      fetch('/voice_status')
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          var loaded = (d.clips || []).filter(function(c) { return c.loaded; }).map(function(c) { return c.name; });
+          document.getElementById('voice-status').innerText =
+            'SD: ' + (d.sdReady ? 'Ready' : 'Not mounted') +
+            ' | PSRAM free: ' + Math.round((d.psramFree || 0) / 1024) + ' KB' +
+            ' | Loaded: ' + (loaded.length ? loaded.join(', ') : 'none');
+        })
+        .catch(function() {});
+    }
+    function playVoice(clip) {
+      fetch('/voice_play?clip=' + encodeURIComponent(clip))
+        .then(function(r) { return r.text(); })
+        .then(function(t) { document.getElementById('voice-status').innerText = t; })
+        .catch(function() {});
+    }
+    function uploadVoice() {
+      var fileInput = document.getElementById('voice-file');
+      if (!fileInput.files || !fileInput.files.length) return;
+      var clip = document.getElementById('voice-clip-name').value;
+      var fd = new FormData();
+      fd.append('file', fileInput.files[0]);
+      document.getElementById('voice-status').innerText = 'Uploading ' + clip + '.wav...';
+      fetch('/voice_upload?name=' + encodeURIComponent(clip), { method: 'POST', body: fd })
+        .then(function(r) { return r.text(); })
+        .then(function(t) { document.getElementById('voice-status').innerText = t; loadVoiceStatus(); })
+        .catch(function() { document.getElementById('voice-status').innerText = 'Upload failed'; });
+    }
     document.addEventListener('click', requestFullscreen, { once: true });
     document.addEventListener('touchstart', requestFullscreen, { once: true });
-    window.onload = function() { connect(); loadDeviceConfig(); loadBrightness(); };
+    window.onload = function() { connect(); loadDeviceConfig(); loadBrightness(); loadVoiceStatus(); };
   </script>
 </body>
 </html>
