@@ -83,6 +83,68 @@ static volatile bool volumeApplyPending = false;
 static volatile uint32_t playToneFreq = 1000;
 #define MATRIX_FW_VERSION "1.3.0"
 
+static uint32_t statsBoots = 0;
+static uint32_t statsCrashes = 0;
+static uint32_t statsSavedTotalMin = 0;
+static uint32_t statsLongestRunMin = 0;
+static uint32_t statsFlushedSessionMin = 0;
+static uint32_t statsLastTickMs = 0;
+static uint64_t statsSessionMs = 0;
+static const char *statsLastReset = "UNKNOWN";
+
+static const char *matrixResetReasonName(esp_reset_reason_t r) {
+    switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT_RST";
+    case ESP_RST_SW:        return "SW_RST";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    default:                return "UNKNOWN";
+    }
+}
+
+static void initUsageStats() {
+    esp_reset_reason_t reason = esp_reset_reason();
+    statsLastReset = matrixResetReasonName(reason);
+    bool crashed = (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+                    reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+                    reason == ESP_RST_BROWNOUT);
+    statsLastTickMs = millis();
+    statsSessionMs = 0;
+    statsFlushedSessionMin = 0;
+    Preferences statsPrefs;
+    if (statsPrefs.begin("usagestats", false)) {
+        statsBoots = statsPrefs.getUInt("boots", 0) + 1;
+        statsCrashes = statsPrefs.getUInt("crashes", 0) + (crashed ? 1 : 0);
+        statsSavedTotalMin = statsPrefs.getUInt("totalMin", 0);
+        statsLongestRunMin = statsPrefs.getUInt("longestMin", 0);
+        statsPrefs.putUInt("boots", statsBoots);
+        statsPrefs.putUInt("crashes", statsCrashes);
+        statsPrefs.end();
+    }
+}
+
+static void tickUsageStats(unsigned long now) {
+    statsSessionMs += static_cast<uint32_t>(now - statsLastTickMs);
+    statsLastTickMs = now;
+    uint32_t sessionMin = static_cast<uint32_t>(statsSessionMs / 60000ULL);
+    if (sessionMin - statsFlushedSessionMin >= 15) {
+        statsSavedTotalMin += (sessionMin - statsFlushedSessionMin);
+        statsFlushedSessionMin = sessionMin;
+        if (sessionMin > statsLongestRunMin) statsLongestRunMin = sessionMin;
+        Preferences statsPrefs;
+        if (statsPrefs.begin("usagestats", false)) {
+            statsPrefs.putUInt("totalMin", statsSavedTotalMin);
+            statsPrefs.putUInt("longestMin", statsLongestRunMin);
+            statsPrefs.end();
+        }
+    }
+}
+
 static void applyEs8311VolumePct(uint8_t pct) {
     if (pct > 100) pct = 100;
     uint8_t reg32 = (pct == 0) ? 0 : static_cast<uint8_t>(((pct * 256) / 100) - 1);
@@ -942,6 +1004,7 @@ void setup() {
             PANEL_RES_X, PANEL_RES_Y, CHAIN_TOP_LEFT_DOWN);
         dma_display->setRotation(2);
     sdCardReady = initializeSdCard();
+    initUsageStats();
 
     ColorBlack  = dma_display->color565(0, 0, 0);   ColorRed    = dma_display->color565(255, 0, 0);
     ColorGreen  = dma_display->color565(0, 255, 0); ColorWhite  = dma_display->color565(255, 255, 255);
@@ -1237,6 +1300,26 @@ void setup() {
                       ",\"masterId\":" + String(deviceConfig.masterId) +
                       ",\"pisteId\":" + String(target_piste_ID) + "}";
         AsyncWebServerResponse *resp = request->beginResponse(200, "application/json", json);
+        resp->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(resp);
+    });
+
+    server.on("/stats", HTTP_GET, [](AsyncWebServerRequest *request){
+        uint64_t liveMs = statsSessionMs + static_cast<uint32_t>(millis() - statsLastTickMs);
+        uint32_t sessionMin = static_cast<uint32_t>(liveMs / 60000ULL);
+        uint32_t unsavedMin = (sessionMin > statsFlushedSessionMin) ? (sessionMin - statsFlushedSessionMin) : 0;
+        uint32_t totalMin = statsSavedTotalMin + unsavedMin;
+        uint32_t longestMin = (sessionMin > statsLongestRunMin) ? sessionMin : statsLongestRunMin;
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "{\"boots\":%lu,\"crashes\":%lu,\"lastReset\":\"%s\","
+                 "\"sessionSec\":%lu,\"totalMin\":%lu,\"longestMin\":%lu,"
+                 "\"freeHeap\":%lu,\"minHeap\":%lu}",
+                 (unsigned long)statsBoots, (unsigned long)statsCrashes, statsLastReset,
+                 (unsigned long)(liveMs / 1000ULL), (unsigned long)totalMin,
+                 (unsigned long)longestMin, (unsigned long)ESP.getFreeHeap(),
+                 (unsigned long)ESP.getMinFreeHeap());
+        AsyncWebServerResponse *resp = request->beginResponse(200, "application/json", buf);
         resp->addHeader("Access-Control-Allow-Origin", "*");
         request->send(resp);
     });
@@ -1590,6 +1673,7 @@ void loop() {
         applyEs8311VolumePct(matrixVolumePct);
     }
 
+    tickUsageStats(currentMillis);
     processWiredFrames();
 
     ws.cleanupClients();

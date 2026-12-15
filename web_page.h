@@ -183,6 +183,10 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
       <button class="btn btn-save" onclick="saveDeviceConfig()">Save</button>
       <div id="device-config-status" style="margin-top:6px;color:#8b949e;font-size:12px;"></div>
     </div>
+
+    <div class="config-section">
+      <div id="matrix-usage-stats" style="color:#8b949e;font-size:12px;">Loading reliability stats...</div>
+    </div>
   </div>
 
   <script>
@@ -363,9 +367,23 @@ const char PAGE_DASHBOARD[] PROGMEM = R"html(
         })
         .catch(function() {});
     }
+    function loadUsageStats() {
+      fetch('/stats')
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          if (d && typeof d.totalMin === 'number') {
+            document.getElementById('matrix-usage-stats').innerText =
+              'Matrix: ' + (d.totalMin / 60).toFixed(1) + 'h total (longest ' +
+              (d.longestMin / 60).toFixed(1) + 'h) | ' + d.boots + ' boots | ' +
+              d.crashes + ' crashes (' + d.lastReset + ') | minHeap ' +
+              Math.round((d.minHeap || 0) / 1024) + ' KB';
+          }
+        })
+        .catch(function() {});
+    }
     document.addEventListener('click', requestFullscreen, { once: true });
     document.addEventListener('touchstart', requestFullscreen, { once: true });
-    window.onload = function() { connect(); loadDeviceConfig(); loadBrightness(); loadVolume(); };
+    window.onload = function() { connect(); loadDeviceConfig(); loadBrightness(); loadVolume(); loadUsageStats(); };
   </script>
 </body>
 </html>
